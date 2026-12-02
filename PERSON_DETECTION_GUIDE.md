@@ -44,16 +44,16 @@ pip install lap
 
 `lap` is needed by the ByteTrack tracker.
 
-### 2.2 Fix OpenCV so windows can open
+### 2.2 OpenCV (only if the window won't open)
 
-`requirements.txt` installs **opencv-python-headless**, which has **no GUI**. With it, the live camera window fails with an error like `The function is not implemented`. Replace it with the normal OpenCV:
+`requirements.txt` installs **opencv-python**, the normal OpenCV that can open windows, so usually nothing extra is needed.
+
+If the Python installation already has **opencv-python-headless** from another project, the two versions conflict and the live window fails with `The function is not implemented`. In that case, reinstall cleanly:
 
 ```powershell
 pip uninstall -y opencv-python-headless opencv-python opencv-contrib-python
 pip install opencv-python
 ```
-
-> Note: if you run `pip install -r requirements.txt` again later, it will bring back the headless version. If that happens, repeat this step.
 
 ### 2.3 Use the GPU (NVIDIA only)
 
@@ -244,7 +244,7 @@ python usb_camera_viewer.py --detect --thermal --imgsz 640
 
 | Problem | Fix |
 |---|---|
-| `The function is not implemented. Rebuild the library with Windows, GTK+ or Cocoa support` | Headless OpenCV is installed. See step 2.2. |
+| `The function is not implemented. Rebuild the library with Windows, GTK+ or Cocoa support` | A headless OpenCV is installed alongside the normal one. See step 2.2. |
 | `No module named 'lap'` | `pip install lap` |
 | Startup says `device=CPU` but there is an NVIDIA GPU | Install the CUDA PyTorch build (step 2.3) |
 | Very slow / low model FPS | Plug the laptop in (battery mode slows the GPU a lot), or use `--imgsz 640` |
