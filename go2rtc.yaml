@@ -1,0 +1,9 @@
+streams: {}
+
+api:
+  listen: ":1984"
+  origin: "*"
+
+log:
+  level: info
+  # warn/error: "reader is too slow" gibi bilgi uyarılarını azaltır (docs/GO2RTC_SLOW_READER.md)
