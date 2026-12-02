@@ -33,8 +33,12 @@ def main() -> None:
     ap.add_argument("--confirm", type=float, default=0.88,
                     help="peak confidence a person must reach once before being shown (default 0.88; "
                          "lower = more people found but more trees/objects)")
-    ap.add_argument("--min-height", type=float, default=12,
-                    help="ignore boxes shorter than this %% of the frame height (default 12)")
+    ap.add_argument("--small-confirm", type=float, default=0.7,
+                    help="peak confidence needed for SMALL/distant boxes (default 0.7)")
+    ap.add_argument("--small-height", type=float, default=25,
+                    help="boxes shorter than this %% of the frame height count as small (default 25)")
+    ap.add_argument("--min-height", type=float, default=5,
+                    help="ignore boxes shorter than this %% of the frame height (default 5)")
     ap.add_argument("--min-ratio", type=float, default=0.2)
     ap.add_argument("--max-ratio", type=float, default=1.2)
     args = ap.parse_args()
@@ -51,7 +55,8 @@ def main() -> None:
 
     tracker = PersonTracker(args.model, args.thermal, args.conf, args.backend, frame_rate=fps,
                             min_ratio=args.min_ratio, max_ratio=args.max_ratio, imgsz=args.imgsz,
-                            min_height=args.min_height / 100, confirm=args.confirm)
+                            min_height=args.min_height / 100, confirm=args.confirm,
+                            small_confirm=args.small_confirm, small_height=args.small_height / 100)
 
     raw_path = out_path + ".raw.mp4"
     writer = cv2.VideoWriter(raw_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))

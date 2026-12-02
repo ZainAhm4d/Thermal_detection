@@ -13,9 +13,13 @@ Thresholds:
     AND reached a peak score >= confirm (default 0.88) at least once. Trees, bushes and other
     person-like objects rarely get that sure; real people do (measured on a labelled recording:
     false boxes -97%, real-person frames kept 95%).
+  - Size-based confirmation: distant people score lower, so a SMALL box (shorter than
+    small_height, default 25% of the frame height) only needs a peak >= small_confirm
+    (default 0.7). Large boxes keep the strict 0.88. Once confirmed, a person stays confirmed
+    when they come closer and their box grows.
   - The model runs at two resolutions (640 and 1280) and the results are merged: 640 is better
     for large/close people, 1280 for small/distant ones.
-  - Boxes shorter than 12% of the frame height are ignored (scope overlay icons/text).
+  - Boxes shorter than min_height (default 5% of the frame height, ~24 px on 480p) are ignored.
   - If two boxes mostly overlap, only the longer-established one is shown (no double boxes).
   - A lost person keeps their ID for ~2 seconds; after that, a reappearance gets a new ID.
   - Only people tracked for at least 0.5 s count as "unique people" (filters one-frame flickers).
@@ -62,8 +66,10 @@ class PersonTracker:
         max_ratio: float = 1.2,
         min_seconds: float = 0.5,
         imgsz: int = 1280,
-        min_height: float = 0.12,
+        min_height: float = 0.05,
         confirm: float = 0.88,
+        small_confirm: float = 0.7,
+        small_height: float = 0.25,
     ) -> None:
         self.thermal, self.conf = thermal, conf
         # Model resolutions to run and merge. Higher finds small/distant people (640 missed a
@@ -75,6 +81,9 @@ class PersonTracker:
         self._hits: Dict[int, int] = {}  # track id -> frames with score >= conf
         self.confirm = confirm  # peak score a track must reach once before it is shown/counted
         self._peak: Dict[int, float] = {}  # track id -> highest score so far
+        self.small_confirm = small_confirm  # lenient peak for small/distant boxes
+        self.small_height = small_height    # boxes shorter than this fraction of frame height are "small"
+        self._confirmed: set = set()        # track ids that passed confirmation (stay confirmed)
 
         self.svc = InferenceService()
         self.svc._get_backend = lambda: backend  # bypass add-on settings
@@ -104,14 +113,19 @@ class PersonTracker:
         det = self._detect(inp, frame.shape[0])
         tracks = self.tracker.update(det, inp)
 
-        # 1) only tracks confirmed by several confident frames
+        # 1) only tracks confirmed by several confident frames; small boxes need a lower peak
+        frame_h = frame.shape[0]
         candidates = []
         for x1, y1, x2, y2, tid, score, _cls, _idx in tracks:
             tid = int(tid)
             if score >= self.conf:
                 self._hits[tid] = self._hits.get(tid, 0) + 1
             self._peak[tid] = max(self._peak.get(tid, 0.0), float(score))
-            if self._hits.get(tid, 0) >= MIN_HITS and self._peak[tid] >= self.confirm:
+            if tid not in self._confirmed and self._hits.get(tid, 0) >= MIN_HITS:
+                small = (y2 - y1) < self.small_height * frame_h
+                if self._peak[tid] >= (self.small_confirm if small else self.confirm):
+                    self._confirmed.add(tid)
+            if tid in self._confirmed:
                 candidates.append((tid, [int(x1), int(y1), int(x2), int(y2)], float(score)))
 
         # 2) drop duplicate boxes on the same person; keep the longer-established track

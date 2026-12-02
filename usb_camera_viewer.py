@@ -92,11 +92,13 @@ class LiveDetector:
     """
 
     def __init__(self, model: str, thermal: bool, conf: float, backend: str, imgsz: int = 1280,
-                 min_height: float = 0.12, confirm: float = 0.88) -> None:
+                 min_height: float = 0.05, confirm: float = 0.88, small_confirm: float = 0.7,
+                 small_height: float = 0.25) -> None:
         from person_tracker import PersonTracker  # heavy import, only when --detect
 
         self.tracker = PersonTracker(model, thermal, conf, backend, frame_rate=30, imgsz=imgsz,
-                                     min_height=min_height, confirm=confirm)
+                                     min_height=min_height, confirm=confirm,
+                                     small_confirm=small_confirm, small_height=small_height)
         self._lock = threading.Lock()
         self._frame = None
         self._new = threading.Event()
@@ -183,8 +185,12 @@ def main() -> None:
     ap.add_argument("--confirm", type=float, default=0.88,
                     help="peak confidence a person must reach once before being shown (default 0.88; "
                          "lower = more people found but more trees/objects)")
-    ap.add_argument("--min-height", type=float, default=12,
-                    help="ignore boxes shorter than this %% of the frame height (default 12)")
+    ap.add_argument("--small-confirm", type=float, default=0.7,
+                    help="peak confidence needed for SMALL/distant boxes (default 0.7)")
+    ap.add_argument("--small-height", type=float, default=25,
+                    help="boxes shorter than this %% of the frame height count as small (default 25)")
+    ap.add_argument("--min-height", type=float, default=5,
+                    help="ignore boxes shorter than this %% of the frame height (default 5)")
     ap.add_argument("--record-boxes", action="store_true",
                     help="draw detection boxes into the recording (default: clean video)")
     args = ap.parse_args()
@@ -197,7 +203,8 @@ def main() -> None:
     if args.detect:
         model = args.model or "yolov8s-thermal"  # same model used for the processed videos
         detector = LiveDetector(model, args.thermal, args.conf, args.backend, args.imgsz,
-                                args.min_height / 100, args.confirm)
+                                args.min_height / 100, args.confirm,
+                                args.small_confirm, args.small_height / 100)
 
     cap = cv2.VideoCapture(args.camera, BACKEND)
     if args.width:
