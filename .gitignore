@@ -71,3 +71,6 @@ htmlcov/
 # Training artifacts
 runs/
 data/models/
+
+# Model weights: allow the published final_model checkpoints
+!final_model/*.pt
