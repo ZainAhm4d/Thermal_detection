@@ -67,3 +67,7 @@ models/*.pt
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Training artifacts
+runs/
+data/models/

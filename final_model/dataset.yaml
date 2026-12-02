@@ -1,0 +1,12 @@
+# Dataset config for thermal person detection fine-tuning.
+# Absolute paths so training works regardless of cwd.
+# Source: LLVIP (Roboflow, CC BY 4.0) - see README.roboflow.txt
+# NOTE: the Roboflow data.yaml references a `valid/` split that is not present
+# in this export, so the official test split is used for validation.
+
+path: C:/Users/muham/OneDrive/Desktop/Thermal_detection/Data
+train: train/images
+val: test/images
+
+nc: 1
+names: ['person']
