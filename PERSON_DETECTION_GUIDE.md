@@ -15,7 +15,7 @@ Both tools use the same detector (`person_tracker.py`). It does the following:
 - Filters out false detections:
   - It only counts something as a person at **confidence ≥ 0.6**.
   - A large box must reach **0.88 confidence at least once** before it is shown. This removes trees, bushes and other objects.
-  - A **small (distant) box**, shorter than 25% of the frame height, only needs to reach **0.7**, because far-away people score lower. Once a person is confirmed, they stay confirmed as they come closer.
+  - A **small (distant) box**, shorter than 12% of the frame height (about 58 px on a 480-pixel-tall video), only needs to reach **0.7**, because far-away people score lower. Once a person is confirmed, they stay confirmed as they come closer.
   - It ignores boxes shorter than **5% of the frame height** (about 24 px on a 480-pixel-tall video). Some of the scope's on-screen icons or text may occasionally get a box.
 
 You don't need the full Home Assistant add-on (web UI, go2rtc, database) for any of this.
@@ -206,10 +206,10 @@ Both tools accept these options:
 | `--conf` | `0.6` | Minimum confidence for a detection to count as a person |
 | `--confirm` | `0.88` | A large box must reach this confidence once before it's shown. Lower it to find more people, at the cost of more trees and objects. Raise it for fewer false boxes. |
 | `--small-confirm` | `0.7` | The same rule for small (distant) boxes. Lower it to find more distant people; raise it if small false boxes appear. |
-| `--small-height` | `25` | Boxes shorter than this % of the frame height count as "small" and use `--small-confirm` |
+| `--small-height` | `12` | Boxes shorter than this % of the frame height count as "small" and use `--small-confirm`. Raising it (e.g. `25`) finds mid-distance people more easily but lets bush and tree patches through. |
 | `--min-height` | `5` | Ignore boxes shorter than this % of the frame height. Raise it (e.g. `12`) if scope icons or text get boxed; lower it for extremely distant people. |
 | `--imgsz` | `1280` | Second model resolution (640 always runs too). Use `640` alone for speed on a weak machine. |
-| `--min-ratio` / `--max-ratio` | `0.2` / `1.2` | Allowed box width/height range for a standing person |
+| `--min-ratio` / `--max-ratio` | `0.2` / `0.8` | Allowed box width/height range. Upright people are about 0.3–0.5 wide per unit of height; a dog seen side-on is about 1.0, so the 0.8 limit drops it. Raise it (e.g. `1.2`) if crouching or sitting people are missed. |
 | `--model` | `yolov8s-thermal` | Model name; leave as is |
 | `--backend` | `cpu` | `cpu` is PyTorch and uses the NVIDIA GPU automatically if available. Leave as is. |
 
@@ -257,6 +257,7 @@ python usb_camera_viewer.py --detect --thermal --imgsz 640
 | It starts downloading a model | It only does this if `data/models/yolov8s-thermal.pt` is missing. Copy that file in to avoid the download. |
 | Trees/bushes boxed as people | Large boxes: raise `--confirm` (e.g. `0.92`). Small boxes: raise `--small-confirm` (e.g. `0.8`). |
 | Scope icons or text boxed as people | Raise `--min-height` (e.g. `12`) |
+| Dogs or other animals boxed as people | Side-on animals are removed by `--max-ratio 0.8`. An animal facing the camera can still get a box; raise `--small-confirm` (e.g. `0.85`) if it is far away. |
 | Distant people missed | Lower `--small-confirm` (e.g. `0.6`) and/or `--min-height` (e.g. `3`) |
 
 ---

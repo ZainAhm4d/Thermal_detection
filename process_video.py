@@ -35,12 +35,13 @@ def main() -> None:
                          "lower = more people found but more trees/objects)")
     ap.add_argument("--small-confirm", type=float, default=0.7,
                     help="peak confidence needed for SMALL/distant boxes (default 0.7)")
-    ap.add_argument("--small-height", type=float, default=25,
-                    help="boxes shorter than this %% of the frame height count as small (default 25)")
+    ap.add_argument("--small-height", type=float, default=12,
+                    help="boxes shorter than this %% of the frame height count as small (default 12)")
     ap.add_argument("--min-height", type=float, default=5,
                     help="ignore boxes shorter than this %% of the frame height (default 5)")
     ap.add_argument("--min-ratio", type=float, default=0.2)
-    ap.add_argument("--max-ratio", type=float, default=1.2)
+    ap.add_argument("--max-ratio", type=float, default=0.8,
+                    help="max box width/height; 0.8 drops side-on animals (people are ~0.3-0.5)")
     args = ap.parse_args()
 
     out_path = args.output or str(Path(args.input).with_name(Path(args.input).stem + "_processed.mp4"))

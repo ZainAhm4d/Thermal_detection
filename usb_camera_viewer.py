@@ -93,7 +93,7 @@ class LiveDetector:
 
     def __init__(self, model: str, thermal: bool, conf: float, backend: str, imgsz: int = 1280,
                  min_height: float = 0.05, confirm: float = 0.88, small_confirm: float = 0.7,
-                 small_height: float = 0.25) -> None:
+                 small_height: float = 0.12) -> None:
         from person_tracker import PersonTracker  # heavy import, only when --detect
 
         self.tracker = PersonTracker(model, thermal, conf, backend, frame_rate=30, imgsz=imgsz,
@@ -187,8 +187,8 @@ def main() -> None:
                          "lower = more people found but more trees/objects)")
     ap.add_argument("--small-confirm", type=float, default=0.7,
                     help="peak confidence needed for SMALL/distant boxes (default 0.7)")
-    ap.add_argument("--small-height", type=float, default=25,
-                    help="boxes shorter than this %% of the frame height count as small (default 25)")
+    ap.add_argument("--small-height", type=float, default=12,
+                    help="boxes shorter than this %% of the frame height count as small (default 12)")
     ap.add_argument("--min-height", type=float, default=5,
                     help="ignore boxes shorter than this %% of the frame height (default 5)")
     ap.add_argument("--record-boxes", action="store_true",

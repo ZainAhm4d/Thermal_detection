@@ -14,12 +14,14 @@ Thresholds:
     person-like objects rarely get that sure; real people do (measured on a labelled recording:
     false boxes -97%, real-person frames kept 95%).
   - Size-based confirmation: distant people score lower, so a SMALL box (shorter than
-    small_height, default 25% of the frame height) only needs a peak >= small_confirm
+    small_height, default 12% of the frame height, ~58 px on 480p) only needs a peak >= small_confirm
     (default 0.7). Large boxes keep the strict 0.88. Once confirmed, a person stays confirmed
     when they come closer and their box grows.
   - The model runs at two resolutions (640 and 1280) and the results are merged: 640 is better
     for large/close people, 1280 for small/distant ones.
   - Boxes shorter than min_height (default 5% of the frame height, ~24 px on 480p) are ignored.
+  - Boxes wider than 0.8 x their height are ignored (max_ratio). Upright people measure ~0.3-0.5;
+    a dog seen side-on measured ~1.0 on recording 181840 and was boxed with the old 1.2 limit.
   - If two boxes mostly overlap, only the longer-established one is shown (no double boxes).
   - A lost person keeps their ID for ~2 seconds; after that, a reappearance gets a new ID.
   - Only people tracked for at least 0.5 s count as "unique people" (filters one-frame flickers).
@@ -63,13 +65,13 @@ class PersonTracker:
         frame_rate: float = 30.0,
         lost_seconds: float = 2.0,
         min_ratio: float = 0.2,
-        max_ratio: float = 1.2,
+        max_ratio: float = 0.8,
         min_seconds: float = 0.5,
         imgsz: int = 1280,
         min_height: float = 0.05,
         confirm: float = 0.88,
         small_confirm: float = 0.7,
-        small_height: float = 0.25,
+        small_height: float = 0.12,
     ) -> None:
         self.thermal, self.conf = thermal, conf
         # Model resolutions to run and merge. Higher finds small/distant people (640 missed a
