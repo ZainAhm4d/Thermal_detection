@@ -30,6 +30,7 @@ WINDOW = "USB Camera"
 BACKEND = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
 RECORD_DIR = Path("recordings")
 NOMINAL_FPS = 30.0
+KEEP_ID_S = 2.0
 
 
 class Recorder:
@@ -93,10 +94,12 @@ class LiveDetector:
 
     def __init__(self, model: str, thermal: bool, conf: float, backend: str, imgsz: int = 1280,
                  min_height: float = 0.05, confirm: float = 0.88, small_confirm: float = 0.7,
-                 small_height: float = 0.12) -> None:
+                 small_height: float = 0.12, zoom=None, keep_id: float = KEEP_ID_S,
+                 lateral: bool = True) -> None:
         from person_tracker import PersonTracker  # heavy import, only when --detect
 
         self.tracker = PersonTracker(model, thermal, conf, backend, frame_rate=30, imgsz=imgsz,
+                                     zoom=zoom, lost_seconds=keep_id, lateral=lateral,
                                      min_height=min_height, confirm=confirm,
                                      small_confirm=small_confirm, small_height=small_height)
         self._lock = threading.Lock()
@@ -190,7 +193,14 @@ def main() -> None:
     ap.add_argument("--small-height", type=float, default=12,
                     help="boxes shorter than this %% of the frame height count as small (default 12)")
     ap.add_argument("--min-height", type=float, default=5,
-                    help="ignore boxes shorter than this %% of the frame height (default 5)")
+                    help="ignore boxes shorter than this %% of the frame height (default 5 = ~24 px on 480p, a person at ~420 m on the SKUA LR at zoom x1; lower values also box the HUD letters)")
+    ap.add_argument("--zoom", type=int, default=None,
+                    help="scope digital zoom (1, 2 or 4) for the distance estimate; default: read from the "
+                         "on-screen 'Zoom Xn' text")
+    ap.add_argument("--keep-id", type=float, default=KEEP_ID_S,
+                    help=f"seconds a lost person keeps their ID (default {KEEP_ID_S:g}; 8-10 on a tripod)")
+    ap.add_argument("--no-lateral", action="store_true",
+                    help="do not estimate left/right movement (saves ~10 ms per detection frame)")
     ap.add_argument("--record-boxes", action="store_true",
                     help="draw detection boxes into the recording (default: clean video)")
     args = ap.parse_args()
@@ -204,7 +214,8 @@ def main() -> None:
         model = args.model or "yolov8s-thermal"  # same model used for the processed videos
         detector = LiveDetector(model, args.thermal, args.conf, args.backend, args.imgsz,
                                 args.min_height / 100, args.confirm,
-                                args.small_confirm, args.small_height / 100)
+                                args.small_confirm, args.small_height / 100, args.zoom, args.keep_id,
+                                lateral=not args.no_lateral)
 
     cap = cv2.VideoCapture(args.camera, BACKEND)
     if args.width:

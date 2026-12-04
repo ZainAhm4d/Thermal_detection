@@ -16,7 +16,7 @@ Both tools use the same detector (`person_tracker.py`). It does the following:
   - It only counts something as a person at **confidence ≥ 0.6**.
   - A large box must reach **0.88 confidence at least once** before it is shown. This removes trees, bushes and other objects.
   - A **small (distant) box**, shorter than 12% of the frame height (about 58 px on a 480-pixel-tall video), only needs to reach **0.7**, because far-away people score lower. Once a person is confirmed, they stay confirmed as they come closer.
-  - It ignores boxes shorter than **5% of the frame height** (about 24 px on a 480-pixel-tall video). Some of the scope's on-screen icons or text may occasionally get a box.
+  - It ignores boxes shorter than **5% of the frame height** (about 24 px on a 480-pixel-tall video, which is a person at roughly 420 m on the SKUA LR at zoom X1). To see farther, use the scope's digital zoom: at X2 the limit is about 840 m, at X4 about 1700 m.
 
 You don't need the full Home Assistant add-on (web UI, go2rtc, database) for any of this.
 
@@ -118,9 +118,69 @@ python process_video.py 'C:\path\to\video.mp4' --thermal --plain -o 'C:\path\to\
   ```
   Done: 3732 frames, person in view in 2300. Output: ...
   Unique people seen: 11
-    person #3: in view 12.4s (from 00:05 to 00:17)
+    person #3: in view 12.4s (from 00:05 to 00:17), last seen moving away
     ...
   ```
+
+### Direction: towards or away from the camera
+
+Each person's direction is worked out from how their box height changes over time. A box that grows means the person is getting closer; one that shrinks means they're moving away.
+
+| Box colour (`--plain`) | Arrow under the box (normal mode) | Meaning |
+|---|---|---|
+| Red | Pointing down, label `TOWARDS +12%` | Coming towards the camera |
+| Blue | Pointing up, label `AWAY -12%` | Moving away |
+| Green / normal colour | None | Not decided yet, or not moving towards or away |
+
+How it decides:
+- It keeps up to 60 seconds of box heights per person, splits them into three parts, and compares the median height of each part. Medians ignore the frame-to-frame box jitter, which is up to ±20% on scope footage.
+- A direction is shown only when all three parts step the same way, the total change is at least 8%, there are at least 4 seconds of history, and the trend has held for 1 second.
+- A sudden size jump of more than about 28% (zoom change, person partly hidden) restarts that person's history.
+
+How long it takes depends on distance, because size changes by walking speed ÷ distance per second:
+
+| Distance | Size change per second (walking) | Time until a direction can be shown |
+|---|---|---|
+| 50 m | ~2.8% | ~4–5 s (the minimum) |
+| 200 m | ~0.7% | ~15–20 s |
+| 500 m | ~0.28% | ~40–60 s |
+| 1000 m | ~0.14% | Not possible within the 60-second window |
+
+These times assume the person keeps the same ID the whole time. On handheld footage, IDs often break every few seconds when the scope moves, and each break restarts the history.
+
+Turn it off with `--no-direction`.
+
+### Direction: walking left or right
+
+Left/right is shown with an **arrow beside the box**, on the side the person is walking towards, as seen in the image. In normal mode the label also gets `LEFT` or `RIGHT` with an approximate walking speed, for example `RIGHT ~1.3m/s`. In `--plain` mode the arrow has the same colour as the box.
+
+Sideways walking is much easier to measure than towards/away. A walker crosses the screen quickly: about 16 px/s at 500 m and 8 px/s at 1000 m at zoom X1. The box size, by comparison, changes by a fraction of a pixel per second. So left/right appears about 1–1.5 seconds after someone starts walking sideways, at any distance where they are detected.
+
+How it works:
+- **The scope's own movement is removed first.** When you pan, or your hand shakes, everything in the image moves. The camera's movement is measured every frame by tracking background points (optical flow) and subtracted. A person standing still therefore reads as "not moving" even while you pan. A person you follow by panning stays centred on screen but is still detected as walking, because the background slides past them.
+- **The scope's HUD is ignored when measuring camera movement.** The crosshair, brackets, icons and text never move, and would otherwise make the camera look still. They are learned automatically as "pixels that never change", so no screen positions are hard-coded. This only affects the movement measurement. Nothing is removed from detection.
+- **Speed is measured in body heights per second,** so one threshold works at every distance and zoom. A walker covers about 0.8 of their own height per second. `LEFT`/`RIGHT` is shown above 0.3 heights/s, held for 0.3 s, and dropped below 0.12.
+- The decision uses the last 1.5 seconds: three time slices that must move consistently one way, so single jittery frames don't trigger it.
+- Frames where the camera movement can't be measured (heavy blur, a featureless sky) are skipped. The label is then missed rather than wrong.
+- A box that stays fixed on screen while the scene moves (the rangefinder's small human icon) never gets a left/right arrow. It still gets its box.
+- A zoom change restarts everyone's left/right history.
+
+Approximate speed in m/s = body heights per second × 1.7 m. It's only meaningful for a full-body box.
+
+Turn it off with `--no-lateral`. This also skips the camera-movement measurement, which saves about 10 ms per frame.
+
+### Distance in metres (SKUA LR)
+
+Each person's distance is estimated from their box height, using the SKUA LR optics: 640×480 sensor, 17 µm pixels and 100 mm lens, which is a focal length of about 5,880 px. A 1.7 m person is about 100 px tall at 100 m, 20 px at 500 m and 10 px at 1000 m (at zoom X1):
+
+`distance ≈ 5880 × 1.7 m × zoom ÷ box height (px)`
+
+- The box height is the median over the last second, which smooths out jitter.
+- The **zoom** is read automatically from the scope's "Zoom X1/X2/X4" text at the bottom of the screen. If it can't be read (bright background, menu open), the last value is kept. To force it, use `--zoom 2`.
+- Accuracy is roughly ±15%, because people differ in height. A crouching person, or one partly hidden, reads as farther away than they are.
+- In normal mode the distance is in the label (for example `~430 m`). In `--plain` mode add `--distance` to write it under each box.
+- To calibrate, have one person stand at a measured distance. If the reading is off, the 5,880 constant (`FOCAL_PX` in `person_tracker.py`) needs adjusting.
+- This only works for footage from the SKUA LR (or another device with the same lens and sensor).
 
 ### Processing a whole folder (PowerShell)
 
@@ -207,7 +267,9 @@ Both tools accept these options:
 | `--confirm` | `0.88` | A large box must reach this confidence once before it's shown. Lower it to find more people, at the cost of more trees and objects. Raise it for fewer false boxes. |
 | `--small-confirm` | `0.7` | The same rule for small (distant) boxes. Lower it to find more distant people; raise it if small false boxes appear. |
 | `--small-height` | `12` | Boxes shorter than this % of the frame height count as "small" and use `--small-confirm`. Raising it (e.g. `25`) finds mid-distance people more easily but lets bush and tree patches through. |
-| `--min-height` | `5` | Ignore boxes shorter than this % of the frame height. Raise it (e.g. `12`) if scope icons or text get boxed; lower it for extremely distant people. |
+| `--min-height` | `5` | Ignore boxes shorter than this % of the frame height. Lower values reach farther (2 = ~1000 m at X1), but on SKUA footage they also box the HUD letters ("Menu", "Zoom X1", range-scale digits) in every frame. |
+| `--zoom` | auto | Scope digital zoom (1, 2 or 4) for the distance estimate. By default it's read from the on-screen "Zoom Xn" text. |
+| `--keep-id` | `2` | Seconds a lost person keeps their ID. On handheld footage, longer values did not help in testing (IDs still broke). On a tripod, try 8–10 for a longer direction history. |
 | `--imgsz` | `1280` | Second model resolution (640 always runs too). Use `640` alone for speed on a weak machine. |
 | `--min-ratio` / `--max-ratio` | `0.2` / `0.8` | Allowed box width/height range. Upright people are about 0.3–0.5 wide per unit of height; a dog seen side-on is about 1.0, so the 0.8 limit drops it. Raise it (e.g. `1.2`) if crouching or sitting people are missed. |
 | `--model` | `yolov8s-thermal` | Model name; leave as is |
@@ -217,7 +279,10 @@ Both tools accept these options:
 
 | Option | Meaning |
 |---|---|
-| `--plain` | Boxes only, no text |
+| `--plain` | Boxes only, no text. Box colour shows direction (see section 3). |
+| `--no-direction` | Don't show towards/away direction: plain boxes are always green |
+| `--no-lateral` | Don't show left/right arrows (also skips the camera-movement measurement) |
+| `--distance` | With `--plain`: write the estimated distance under each box |
 | `-o` | Output file path |
 
 `usb_camera_viewer.py` only:
@@ -230,6 +295,7 @@ Both tools accept these options:
 | `--detect` | Turn on live detection |
 | `--record` | Start recording immediately |
 | `--record-boxes` | Draw boxes into the recording |
+| `--no-lateral` | Don't estimate left/right (slightly faster) |
 
 Examples:
 
@@ -258,7 +324,9 @@ python usb_camera_viewer.py --detect --thermal --imgsz 640
 | Trees/bushes boxed as people | Large boxes: raise `--confirm` (e.g. `0.92`). Small boxes: raise `--small-confirm` (e.g. `0.8`). |
 | Scope icons or text boxed as people | Raise `--min-height` (e.g. `12`) |
 | Dogs or other animals boxed as people | Side-on animals are removed by `--max-ratio 0.8`. An animal facing the camera can still get a box; raise `--small-confirm` (e.g. `0.85`) if it is far away. |
-| Distant people missed | Lower `--small-confirm` (e.g. `0.6`) and/or `--min-height` (e.g. `3`) |
+| Distant people missed | Lower `--small-confirm` (e.g. `0.6`); use the scope's digital zoom (X2/X4) for far targets |
+| Distance looks 2× or 4× wrong | The zoom wasn't read correctly. Pass `--zoom 1`, `--zoom 2` or `--zoom 4`. |
+| Left/right arrow rarely appears | It needs the same ID for about 1.5 s and a measurable camera movement. Very blurry or featureless scenes (sky, fog) skip frames. Hold the scope steadier, or use a tripod. |
 
 ---
 
@@ -267,6 +335,8 @@ python usb_camera_viewer.py --detect --thermal --imgsz 640
 - **Unique-people count on handheld footage is too high.** When the camera pans away and back, or a person is hidden for more than ~2 seconds, they get a new ID. The boxes are still correct; only the count is inflated.
 - **Very small or heavily hidden people can be missed.** A person who is only a few pixels tall, or mostly behind a tree, may not reach the confidence needed.
 - **Some trees or warm objects can still appear occasionally.** The filters remove most of them (about 97% fewer false boxes in testing) but not all.
+- **Direction is slow and often missing on handheld footage.** It needs several seconds of the same ID, and IDs break when the scope moves. Close people whose box is cut off by the frame edge, or who crouch, give unreliable sizes. At 500–1000 m the size change is too small to measure in a reasonable time. It also can't tell your own movement apart from theirs.
+- **Left/right has no real-footage confirmation yet.** In the test recordings people walk along the road (towards or away), not across. It was validated on synthetic clips built from the real footage (exact ground truth, hand-held shake and panning): correct for walkers 12–40 px tall, never wrong for people standing still. Footage of someone crossing the view is the best next test.
 
 ---
 
