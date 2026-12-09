@@ -1,0 +1,6 @@
+[Unit]
+Description=Thermal Dual Vision health check
+
+[Service]
+Type=oneshot
+ExecStart=/opt/thermal-vision/deploy/pi/healthcheck.sh

@@ -5,7 +5,7 @@ This module contains Pydantic models for all configuration sections.
 All models include validation rules and default values.
 """
 import re
-from typing import List, Literal, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Tuple
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
@@ -55,12 +55,31 @@ class DetectionConfig(BaseModel):
         description="Maximum person aspect ratio (width/height); used when preset is custom"
     )
     enable_tracking: bool = Field(
-        default=False,
-        description="Enable object tracking (future feature)"
+        default=True,
+        description=(
+            "Track objects across frames. Required for animal filtering, "
+            "approach/recede detection and one-alert-per-intruder behaviour."
+        )
     )
-    inference_backend: Literal["auto", "cpu", "onnx", "openvino", "tensorrt"] = Field(
+    filter_animals: bool = Field(
+        default=True,
+        description=(
+            "Drop detections whose tracked shape says quadruped (wide and low) "
+            "rather than human (tall and narrow). Needs enable_tracking."
+        )
+    )
+    require_confirmed_human: bool = Field(
+        default=True,
+        description=(
+            "Only raise a person event once a track is confirmed human "
+            "(persistent + confident + human-shaped). Distant objects too small "
+            "to classify are logged as unknown contacts instead of alerting. "
+            "Needs enable_tracking."
+        )
+    )
+    inference_backend: Literal["auto", "cpu", "onnx", "openvino", "tensorrt", "hailo"] = Field(
         default="auto",
-        description="Inference backend: auto (TensorRT>OpenVINO>ONNX>PT, if available), onnx, openvino (Intel iGPU/NPU/CPU), tensorrt (NVIDIA GPU), cpu (PyTorch)"
+        description="Inference backend: auto (Hailo>TensorRT>OpenVINO>ONNX>PT, if available), onnx, openvino (Intel iGPU/NPU/CPU), tensorrt (NVIDIA GPU), hailo (Raspberry Pi AI HAT+, needs <model>.hef), cpu (PyTorch)"
     )
 
     @field_validator("inference_resolution")
@@ -86,6 +105,65 @@ class DetectionConfig(BaseModel):
         if self.aspect_ratio_preset == "thermal_person":
             return 0.25, 1.0
         return self.aspect_ratio_min, self.aspect_ratio_max
+
+
+class SceneMotionConfig(BaseModel):
+    """Moving-camera support: camera-motion compensation, motion-only tracks
+    and optional pan/tilt mount control. Runs on its own thread per camera at
+    analysis_fps, beside YOLO. Off by default (extra CPU per camera)."""
+
+    enabled: bool = Field(
+        default=False,
+        description=(
+            "Estimate camera motion (pan/tilt/zoom/shake) on every analysed frame, "
+            "detect movement against the compensated background and track it."
+        ),
+    )
+    analysis_fps: int = Field(default=15, ge=5, le=30,
+                              description="Frames per second analysed for camera motion")
+    overlay: Literal["none", "skua_lr"] = Field(
+        default="none",
+        description="Burned-in HUD to ignore (skua_lr: SHIBLI SKUA-LR reticle and markers)",
+    )
+    half_resolution: bool = Field(
+        default=False,
+        description="Run the motion detector at half resolution (about 3x cheaper; for Raspberry Pi)",
+    )
+    movement_alerts: bool = Field(
+        default=True,
+        description=(
+            "Report verified movement that YOLO has not identified as "
+            "'unidentified movement' (low priority; never a person alarm)"
+        ),
+    )
+    movement_realert_s: float = Field(default=60.0, ge=5.0, le=3600.0)
+    movement_alerts_static_only: bool = Field(
+        default=True,
+        description=(
+            "Only report movement first seen and verified while the camera was "
+            "still (during a pan, residual misalignment looks like movement)"
+        ),
+    )
+    mount_control: Literal["off", "dry_run", "rpi_rf"] = Field(
+        default="off",
+        description=(
+            "Pan/tilt mount: off, dry_run (decide and log presses, send nothing), "
+            "rpi_rf (send recorded remote codes via a 433/315 MHz transmitter)"
+        ),
+    )
+    mount_hfov_deg: float = Field(default=6.2, gt=0.1, le=120.0)
+    mount_vfov_deg: float = Field(default=4.6, gt=0.1, le=120.0)
+    mount_speed_deg_s: float = Field(default=7.5, gt=0.1, le=120.0)
+    mount_scan_enabled: bool = True
+    mount_arc_left_deg: float = Field(default=-45.0, ge=-180.0, le=0.0)
+    mount_arc_right_deg: float = Field(default=45.0, ge=0.0, le=180.0)
+    rf_gpio: int = Field(default=17, ge=0, le=40)
+    rf_codes: Dict[str, int] = Field(
+        default_factory=dict,
+        description="Recorded remote codes per command: left, right, up, down",
+    )
+    rf_pulse_us: int = Field(default=350, ge=50, le=5000)
+    rf_protocol: int = Field(default=1, ge=1, le=10)
 
 
 class MotionPreset(BaseModel):
@@ -584,4 +662,8 @@ class AppConfig(BaseModel):
     appearance: AppearanceConfig = Field(
         default_factory=AppearanceConfig,
         description="Appearance configuration (theme and language)"
+    )
+    scene_motion: SceneMotionConfig = Field(
+        default_factory=SceneMotionConfig,
+        description="Moving-camera compensation, motion-only tracks and mount control"
     )

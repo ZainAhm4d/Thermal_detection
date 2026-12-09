@@ -316,6 +316,58 @@ class MqttService:
             },
         )
 
+        # Sensor: what the tracker currently believes is out there.
+        # motion / unconfirmed / animal / human. Exposed separately from the
+        # person binary sensor so an automation can react to an unidentified
+        # distant contact without treating it as a confirmed intruder.
+        self._publish_ha_config(
+            component="sensor",
+            object_id=f"track_state_{safe_id}",
+            config={
+                "name": f"{cam.name} Track State",
+                "icon": "mdi:radar",
+                "state_topic": f"{prefix}/camera/{cam.id}/track_state",
+                "json_attributes_topic": f"{prefix}/camera/{cam.id}/track",
+                "unique_id": f"tdv_track_state_{safe_id}",
+                "device": device_info,
+                **availability_fields,
+            },
+        )
+
+        # Binary sensor: is anything moving at all, person or not? Separate
+        # from the person sensor so an automation can watch either.
+        self._publish_ha_config(
+            component="binary_sensor",
+            object_id=f"movement_{safe_id}",
+            config={
+                "name": f"{cam.name} Movement",
+                "device_class": "motion",
+                "state_topic": f"{prefix}/camera/{cam.id}/track",
+                "value_template": "{{ 'ON' if value_json.moving else 'OFF' }}",
+                "payload_on": "ON",
+                "payload_off": "OFF",
+                "off_delay": 30,
+                "unique_id": f"tdv_movement_{safe_id}",
+                "device": device_info,
+                **availability_fields,
+            },
+        )
+
+        # Sensor: approaching / receding / static / unknown.
+        self._publish_ha_config(
+            component="sensor",
+            object_id=f"track_direction_{safe_id}",
+            config={
+                "name": f"{cam.name} Track Direction",
+                "icon": "mdi:arrow-expand-all",
+                "state_topic": f"{prefix}/camera/{cam.id}/track",
+                "value_template": "{{ value_json.direction | default('unknown', true) }}",
+                "unique_id": f"tdv_track_direction_{safe_id}",
+                "device": device_info,
+                **availability_fields,
+            },
+        )
+
     def _publish_camera_state(self, cam: Any, latest: Optional[Any], prefix: str) -> None:
         self.client.publish(
             f"{prefix}/camera/{cam.id}/person",
@@ -397,8 +449,16 @@ class MqttService:
         safe_id = camera_id.replace("-", "_")
         self._clear_ha_config("binary_sensor", f"person_detected_{safe_id}")
         self._clear_ha_config("sensor", f"last_event_{safe_id}")
+        # These were previously left behind, stranding orphan entities in HA
+        # after a camera was deleted.
+        self._clear_ha_config("sensor", f"person_count_{safe_id}")
+        self._clear_ha_config("sensor", f"track_state_{safe_id}")
+        self._clear_ha_config("sensor", f"track_direction_{safe_id}")
+        self._clear_ha_config("binary_sensor", f"movement_{safe_id}")
         self.client.publish(f"{prefix}/camera/{camera_id}/person", "OFF", retain=True)
         self.client.publish(f"{prefix}/camera/{camera_id}/event", "", retain=True)
+        self.client.publish(f"{prefix}/camera/{camera_id}/track", "", retain=True)
+        self.client.publish(f"{prefix}/camera/{camera_id}/track_state", "", retain=True)
 
     def publish_event(self, event_data: Dict[str, Any], person_detected: bool = True):
         """
@@ -462,6 +522,96 @@ class MqttService:
             logger.error(f"Failed to publish event: {e}")
             self.last_error = str(e)
     
+    def publish_track_state(
+        self,
+        camera_id: str,
+        state: str,
+        direction: str = "unknown",
+        track_id: Optional[int] = None,
+        confidence: float = 0.0,
+        height_px: int = 0,
+        identity: str = "unknown",
+        lateral: str = "unknown",
+        moving: bool = False,
+    ) -> None:
+        """Publish a track's verdict, separately from person events.
+
+        This is deliberately not the ``person`` binary sensor. A distant object
+        we cannot classify ("unconfirmed") must not light up a person alarm,
+        but it should still be visible in Home Assistant so an automation can
+        treat it as a low-priority contact. ``direction`` lets an automation
+        escalate only for a human actually closing on the camera.
+        """
+        if not self.client or not self.connected:
+            return
+        try:
+            config = self.settings_service.load_config().mqtt
+            prefix = config.topic_prefix
+            payload = json.dumps(
+                {
+                    "camera_id": camera_id,
+                    "track_id": track_id,
+                    "state": state,
+                    # Identity and movement are separate facts: an automation
+                    # may want "anything moving" or "a person, moving or not".
+                    "identity": identity,
+                    "moving": bool(moving),
+                    "direction": direction,
+                    "lateral": lateral,
+                    "confidence": round(float(confidence), 4),
+                    "height_px": int(height_px),
+                },
+                default=str,
+            )
+            topic = f"{prefix}/camera/{camera_id}/track"
+            self.client.publish(topic, payload, retain=True)
+            self._track_publish(topic, payload)
+
+            state_topic = f"{prefix}/camera/{camera_id}/track_state"
+            self.client.publish(state_topic, state, retain=True)
+            self._track_publish(state_topic, state)
+        except Exception as e:
+            logger.error(f"Failed to publish track state: {e}")
+            self.last_error = str(e)
+
+    def publish_movement(
+        self,
+        camera_id: str,
+        state: str,
+        track_id: int,
+        bbox: Any = None,
+        net_travel_px: float = 0.0,
+        camera_state: str = "unknown",
+    ) -> None:
+        """Verified movement that YOLO has not identified (motion-only track).
+
+        Low priority by design: published on its own ``movement`` topic, never
+        on the person or track topics. ``state`` is ``unidentified_movement``
+        or ``animal_candidate``; ``camera_state`` says what the camera itself
+        was doing (static, panning, zooming...).
+        """
+        if not self.client or not self.connected:
+            return
+        try:
+            prefix = self.settings_service.load_config().mqtt.topic_prefix
+            payload = json.dumps(
+                {
+                    "camera_id": camera_id,
+                    "motion_track_id": int(track_id),
+                    "state": state,
+                    "bbox": [int(v) for v in bbox] if bbox is not None else None,
+                    "net_travel_px": round(float(net_travel_px), 1),
+                    "camera_state": camera_state,
+                },
+                default=str,
+            )
+            topic = f"{prefix}/camera/{camera_id}/movement"
+            self.client.publish(topic, payload, retain=False)
+            self._track_publish(topic, payload)
+        except Exception as e:
+            logger.error(f"Failed to publish movement: {e}")
+            self.last_error = str(e)
+
     def _track_publish(self, topic: str, payload: Any) -> None:
         """Track published messages for monitoring."""
         try:

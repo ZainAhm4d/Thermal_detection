@@ -1,0 +1,20 @@
+[Unit]
+Description=go2rtc (capture stick -> RTSP restream, live view)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=thermal
+Group=thermal
+SupplementaryGroups=video
+WorkingDirectory=/opt/thermal-vision
+# The backend manages this file (camera streams); the capture-stick stream
+# from deploy/pi/go2rtc.capture.yaml is merged in by setup.sh.
+ExecStart=/usr/local/bin/go2rtc -config /opt/thermal-vision/go2rtc.yaml
+Restart=always
+RestartSec=3
+StartLimitIntervalSec=0
+
+[Install]
+WantedBy=multi-user.target

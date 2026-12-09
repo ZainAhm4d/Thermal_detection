@@ -1,0 +1,13 @@
+# The SKUA-LR's analog video (PAL) arrives through a USB capture stick as
+# /dev/video0. go2rtc runs ffmpeg to:
+#   * de-interlace (yadif) -- interlaced PAL "combs" anything moving, which
+#     breaks camera-motion estimation and blurs small, distant people;
+#   * encode H.264 (software; the Pi 5 has no hardware encoder) for live view
+#     and for the detector, which reads rtsp://127.0.0.1:8554/skua.
+# In the app, add the camera with RTSP URL rtsp://127.0.0.1:8554/skua
+#
+# Check the stick's formats first:  v4l2-ctl -d /dev/video0 --list-formats-ext
+# and adjust input_format / video_size below (NTSC: 720x480).
+streams:
+  skua:
+    - "exec:ffmpeg -hide_banner -loglevel error -f v4l2 -input_format yuyv422 -video_size 720x576 -i /dev/video0 -vf yadif=0:-1:0 -c:v libx264 -preset ultrafast -tune zerolatency -g 50 -pix_fmt yuv420p -f rtsp {output}"

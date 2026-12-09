@@ -1,0 +1,31 @@
+# Raspberry Pi 5 + AI HAT+ (Hailo) install: no PyTorch, Ultralytics, OpenVINO
+# or ONNX Runtime -- YOLO runs on the Hailo accelerator from a precompiled
+# .hef (see docs/RASPBERRY_PI.md). Saves ~3 GB of disk and ~0.5-1 GB of RAM.
+#
+# HailoRT's Python package (hailo_platform) comes from Raspberry Pi OS:
+#   sudo apt install hailo-all
+# so the virtualenv must be created with --system-site-packages.
+#
+# Radio mount control (optional): RPi.GPIO does not support the Pi 5, so
+# deploy/pi/setup.sh installs rpi-lgpio (a drop-in replacement) and
+# rpi-rf with --no-deps.
+fastapi
+uvicorn
+opencv-python-headless
+numpy
+python-multipart
+pydantic
+sqlalchemy
+aiosqlite
+pillow
+imageio
+imageio-ffmpeg
+httpx
+websockets
+psutil
+openai
+pyyaml
+paho-mqtt
+python-telegram-bot
+prometheus-client
+scipy

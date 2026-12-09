@@ -6,11 +6,19 @@ This service handles YOLOv8 model loading, preprocessing, and inference.
 import logging
 import shutil
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-from ultralytics import YOLO
+
+from app.services.hailo_backend import HailoYOLO, hailo_available
+
+
+def YOLO(*args, **kwargs):  # noqa: N802 - keeps the Ultralytics call sites unchanged
+    """Lazy Ultralytics import: it pulls in PyTorch, which the Raspberry Pi
+    (Hailo backend) install does not have."""
+    from ultralytics import YOLO as _YOLO
+    return _YOLO(*args, **kwargs)
 
 
 logger = logging.getLogger(__name__)
@@ -49,7 +57,7 @@ class InferenceService:
     
     def __init__(self):
         """Initialize inference service."""
-        self.model: Optional[YOLO] = None
+        self.model: Optional[Any] = None
         self.model_name: Optional[str] = None
         self._inference_device: Optional[str] = None  # e.g. "intel:gpu" for OpenVINO iGPU
         self.active_backend: str = "unknown"
@@ -83,11 +91,14 @@ class InferenceService:
         self,
         tensorrt_path: Path,
         onnx_path: Path,
+        hef_path: Optional[Path] = None,
     ) -> str:
         """
         Auto-select best backend based on available assets and hardware.
         Priority: TensorRT > OpenVINO (GPU) > ONNX > PyTorch.
         """
+        if hef_path is not None and hef_path.exists() and hailo_available():
+            return "hailo"
         if tensorrt_path.exists():
             return "tensorrt"
 
@@ -154,14 +165,25 @@ class InferenceService:
             pytorch_path = self.MODELS_DIR / f"{model_name}.pt"
             root_pytorch_path = Path.cwd() / f"{model_name}.pt"
             openvino_dir = self.MODELS_DIR / f"{model_name}_openvino_model"
+            hef_path = self.MODELS_DIR / f"{model_name}.hef"
 
             if backend == "auto":
-                backend = self._resolve_auto_backend(tensorrt_path, onnx_path)
+                backend = self._resolve_auto_backend(tensorrt_path, onnx_path, hef_path)
                 logger.info("Auto-selected inference backend: %s", backend)
             self.active_backend = backend
 
+            # Hailo accelerator (Raspberry Pi AI HAT+): a precompiled HEF.
+            if backend == "hailo":
+                if not hef_path.exists():
+                    raise FileNotFoundError(
+                        f"Hailo model not found: {hef_path}. Compile it on a PC with the "
+                        "Hailo Dataflow Compiler (see docs/RASPBERRY_PI.md)."
+                    )
+                logger.info("Loading Hailo model: %s", hef_path)
+                self.model = HailoYOLO(hef_path)
+                self.model_name = model_name
             # OpenVINO (Intel iGPU / NPU / CPU) - Scrypted tarzı parametrik
-            if backend == "openvino":
+            elif backend == "openvino":
                 if openvino_dir.exists():
                     logger.info("Loading OpenVINO model: %s (Intel iGPU/NPU/CPU)", openvino_dir)
                     self.model = YOLO(str(openvino_dir), task='detect')

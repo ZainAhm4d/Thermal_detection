@@ -1,0 +1,28 @@
+[Unit]
+Description=Thermal Dual Vision backend (detection, tracking, mount control)
+After=network-online.target go2rtc.service
+Wants=network-online.target go2rtc.service
+
+[Service]
+Type=simple
+User=thermal
+Group=thermal
+SupplementaryGroups=video gpio plugdev
+WorkingDirectory=/opt/thermal-vision
+EnvironmentFile=-/opt/thermal-vision/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=OPENBLAS_NUM_THREADS=1
+# Wait for go2rtc's API (it restreams the capture stick), then start.
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do curl -fsS http://127.0.0.1:1984/api/streams >/dev/null && exit 0; sleep 1; done; exit 0'
+ExecStart=/opt/thermal-vision/.venv/bin/python -m app.main
+# 24/7: always come back, after a crash or an out-of-memory kill.
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=0
+# Keep the rest of the system alive if memory runs out: this is killed first.
+OOMScoreAdjust=300
+MemoryMax=3G
+Nice=-2
+
+[Install]
+WantedBy=multi-user.target

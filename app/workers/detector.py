@@ -31,7 +31,20 @@ from app.db.models import Camera, Event, CameraStatus
 from app.db.session import session_scope
 from app.services.camera import CameraService
 from app.services.events import get_event_service
+from app.services.tracking import (
+    TrackState,
+    estimate_camera_shift,
+    get_tracking_service,
+    hot_blob_shape,
+    upright_heat_ratio,
+)
 from app.services.ai import get_ai_service
+from app.services.intrusion_motion_detector import attach_motion_evidence
+from app.services.camera_motion_compensation import (
+    CameraMotionCompensator,
+    CompensationConfig,
+)
+from app.services.scene_motion import OVERLAYS, SceneMotionAnalyzer, settings_from_config
 from app.services.inference import get_inference_service
 from app.services.media import get_media_service
 from app.services.settings import get_settings_service
@@ -79,6 +92,7 @@ class DetectorWorker:
         self.camera_service = CameraService()
         self.inference_service = get_inference_service()
         self.event_service = get_event_service()
+        self.tracking_service = get_tracking_service()
         self.ai_service = get_ai_service()
         self.settings_service = get_settings_service()
         self.media_service = get_media_service()
@@ -114,6 +128,15 @@ class DetectorWorker:
         self.last_gate_log: Dict[str, float] = {}
         self.last_fallback_log: Dict[str, float] = {}
         self.no_detection_streak: Dict[str, int] = defaultdict(int)
+        self.last_tracks: Dict[str, List[Dict[str, Any]]] = {}
+        # Previous grayscale frame per camera, for cancelling mount sway.
+        self.prev_track_gray: Dict[str, Any] = {}
+        # Per-camera compensator for HUD sights when scene_motion is off.
+        self.track_compensators: Dict[str, Any] = {}
+        # Moving-camera analysis per camera (config.scene_motion), and the
+        # snapshot last handed to the tracker.
+        self.scene_motion: Dict[str, SceneMotionAnalyzer] = {}
+        self.prev_scene_snap: Dict[str, Any] = {}
         self.last_motion_area: Dict[str, int] = defaultdict(int)
         self.thermal_motion_peak_area: Dict[str, int] = defaultdict(int)
         self.thermal_motion_peak_ts: Dict[str, float] = {}
@@ -195,6 +218,14 @@ class DetectorWorker:
         self.zone_history.clear()
         self.last_event_time.clear()
         self.event_start_time.clear()
+        self.last_tracks.clear()
+        self.prev_track_gray.clear()
+        self.track_compensators.clear()
+        for analyzer in list(self.scene_motion.values()):
+            analyzer.stop()
+        self.scene_motion.clear()
+        self.prev_scene_snap.clear()
+        self.tracking_service.reset()
         self.motion_state.clear()
         self.zone_cache.clear()
         self.last_status_update.clear()
@@ -245,6 +276,14 @@ class DetectorWorker:
         self.no_detection_streak.pop(camera_id, None)
         self.last_relaxed_infer_time.pop(camera_id, None)
         self.stale_gate_hits.pop(camera_id, None)
+        self.last_tracks.pop(camera_id, None)
+        self.prev_track_gray.pop(camera_id, None)
+        self.track_compensators.pop(camera_id, None)
+        analyzer = self.scene_motion.pop(camera_id, None)
+        if analyzer is not None:
+            analyzer.stop()
+        self.prev_scene_snap.pop(camera_id, None)
+        self.tracking_service.cleanup_camera(camera_id)
         self.last_motion_area.pop(camera_id, None)
         self.thermal_motion_peak_area.pop(camera_id, None)
         self.thermal_motion_peak_ts.pop(camera_id, None)
@@ -1186,6 +1225,9 @@ class DetectorWorker:
                             )
                             with frame_lock:
                                 latest_frame["frame"] = frame
+                            analyzer = self.scene_motion.get(camera_id)
+                            if analyzer is not None:
+                                analyzer.submit(frame, time.time())
                             with self.latest_frame_locks[camera_id]:
                                 self.latest_frames[camera_id] = frame
                             record_fps_local = max(1.0, float(record_fps))
@@ -1224,6 +1266,20 @@ class DetectorWorker:
                             cap.release()
                         except Exception:
                             pass
+
+            scene_cfg = getattr(config, "scene_motion", None)
+            if scene_cfg is not None and bool(getattr(scene_cfg, "enabled", False)):
+                try:
+                    analyzer = SceneMotionAnalyzer(settings_from_config(scene_cfg), camera_id)
+                    analyzer.start()
+                    self.scene_motion[camera_id] = analyzer
+                    logger.info(
+                        "SCENE_MOTION camera=%s enabled analysis_fps=%s overlay=%s half_res=%s mount=%s",
+                        camera_id, scene_cfg.analysis_fps, scene_cfg.overlay,
+                        scene_cfg.half_resolution, scene_cfg.mount_control,
+                    )
+                except Exception:
+                    logger.exception("SCENE_MOTION camera=%s failed to start", camera_id)
 
             reader_thread = threading.Thread(
                 target=reader_loop,
@@ -1280,6 +1336,16 @@ class DetectorWorker:
                     frame = latest_frame["frame"]
                     if frame is not None:
                         frame = frame.copy()
+                # With scene motion on, use the most recently *analysed* frame,
+                # so the camera transform between two tracked frames is exact.
+                # A stalled analyzer (> 1 s behind) falls back to the raw frame.
+                scene_snap = None
+                analyzer = self.scene_motion.get(camera_id)
+                if analyzer is not None and frame is not None:
+                    snap = analyzer.latest()
+                    if snap is not None and current_time - snap.timestamp <= 1.0:
+                        scene_snap = snap
+                        frame = snap.frame.copy()
                 if frame is None:
                     self._update_camera_status(camera_id, CameraStatus.RETRYING, None)
                     time.sleep(0.2)
@@ -1465,6 +1531,172 @@ class DetectorWorker:
                 # Update detection history
                 detections_after_qual = len(detections)
                 detections = self._filter_detections_by_zones(camera, detections, frame.shape)
+
+                # ------------------------------------------------------------
+                # Tracking, animal rejection and human confirmation.
+                #
+                # The model is single-class: it says "person" for any warm,
+                # person-shaped blob, including animals. So what a detection
+                # *is* has to be decided across frames, not within one.
+                # ------------------------------------------------------------
+                track_dicts: List[Dict[str, Any]] = []
+                confirmed_human = not bool(
+                    getattr(config.detection, "require_confirmed_human", True)
+                )
+                if bool(getattr(config.detection, "enable_tracking", True)):
+                    # Measure where each box's warmth sits, so a quadruped
+                    # merged with a warm vertical background is not mistaken
+                    # for an upright person.
+                    gray_frame = None
+                    try:
+                        gray_frame = (
+                            frame if frame.ndim == 2
+                            else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                        )
+                        for det in detections:
+                            bx1, by1, bx2, by2 = (int(v) for v in det["bbox"])
+                            crop = gray_frame[max(0, by1):max(0, by2),
+                                              max(0, bx1):max(0, bx2)]
+                            det["upright_ratio"] = upright_heat_ratio(crop)
+                            aspect, top = hot_blob_shape(crop)
+                            det["blob_aspect"] = aspect
+                            det["blob_top"] = top
+                    except Exception:
+                        logger.debug("upright ratio failed", exc_info=True)
+                    # Cancel mount sway (wind, passing traffic) so background
+                    # clutter keeps a fixed position and only real movement
+                    # counts as movement. Sub-pixel estimates are noise.
+                    shift = None
+                    scene_motion = None
+                    if scene_snap is not None:
+                        # Exact transform since the last tracked frame, and
+                        # which boxes contain movement against the background.
+                        scene_motion = SceneMotionAnalyzer.motion_between(
+                            self.prev_scene_snap.get(camera_id), scene_snap)
+                        self.prev_scene_snap[camera_id] = scene_snap
+                        attach_motion_evidence(detections, scene_snap.candidates)
+                        self.prev_track_gray.pop(camera_id, None)
+                    elif (gray_frame is not None
+                          and OVERLAYS.get(str(config.scene_motion.overlay))):
+                        # A sight with a burned-in HUD: whole-frame phase
+                        # correlation locks onto the static overlay and reads
+                        # a pan as "camera still" (measured ~0.1 px/frame on a
+                        # 23 px/frame pan), so every tree looks like it moves.
+                        # The compensator masks the overlay.
+                        self.prev_scene_snap.pop(camera_id, None)
+                        comp = self.track_compensators.get(camera_id)
+                        if comp is None:
+                            comp = CameraMotionCompensator(CompensationConfig(
+                                ignore_regions=OVERLAYS[str(config.scene_motion.overlay)]))
+                            self.track_compensators[camera_id] = comp
+                        try:
+                            scene_motion = comp.update(gray_frame, current_time)
+                        except Exception:
+                            logger.debug("camera motion failed", exc_info=True)
+                    elif gray_frame is not None:
+                        self.prev_scene_snap.pop(camera_id, None)
+                        try:
+                            shift = estimate_camera_shift(
+                                self.prev_track_gray.get(camera_id), gray_frame,
+                                deadband_px=float(getattr(
+                                    config.detection, "sway_deadband_px", 0.5)),
+                            )
+                        except Exception:
+                            logger.debug("camera shift failed", exc_info=True)
+                        self.prev_track_gray[camera_id] = gray_frame
+                    tracks = self.tracking_service.update(
+                        camera_id, detections, frame.shape, current_time,
+                        camera_shift=shift, camera_motion=scene_motion,
+                    )
+                    track_dicts = [t.to_dict() for t in tracks]
+
+                    by_box = {tuple(t.bbox): t for t in tracks}
+                    for det in detections:
+                        t = by_box.get(tuple(int(v) for v in det["bbox"]))
+                        if t is not None:
+                            det["track_id"] = t.track_id
+                            det["track_state"] = t.state.value
+                            det["direction"] = t.direction.value
+                            det["lateral"] = t.lateral.value
+                            det["identity"] = t.identity.value
+                            det["moving"] = t.moving
+
+                    if bool(getattr(config.detection, "filter_animals", True)):
+                        kept = [
+                            d for d in detections
+                            if d.get("track_state") != TrackState.ANIMAL.value
+                        ]
+                        if len(kept) != len(detections):
+                            logger.info(
+                                "TRACK_FILTER camera=%s dropped_animals=%s remaining=%s",
+                                camera_id,
+                                len(detections) - len(kept),
+                                len(kept),
+                            )
+                        detections = kept
+
+                    confirmed_human = confirmed_human or any(
+                        t.state == TrackState.HUMAN for t in tracks
+                    )
+
+                    for t in self.tracking_service.alerts(camera_id, tracks, current_time):
+                        logger.info(
+                            "TRACK_ALERT camera=%s track=%s state=%s direction=%s "
+                            "peak_conf=%.2f height_px=%s age=%.1fs",
+                            camera_id,
+                            t.track_id,
+                            t.state.value,
+                            t.direction.value,
+                            t.peak_confidence,
+                            int(t.height),
+                            t.age_seconds,
+                        )
+                        try:
+                            self.mqtt_service.publish_track_state(
+                                camera_id=camera_id,
+                                state=t.state.value,
+                                direction=t.direction.value,
+                                track_id=t.track_id,
+                                confidence=t.peak_confidence,
+                                height_px=int(t.height),
+                                identity=t.identity.value,
+                                lateral=t.lateral.value,
+                                moving=t.moving,
+                            )
+                        except Exception:
+                            logger.debug("track state publish failed", exc_info=True)
+
+                    # Movement YOLO has not identified. Motion-only tracks that
+                    # overlap any YOLO track are that object's own movement.
+                    if scene_snap is not None and analyzer is not None:
+                        try:
+                            moves = analyzer.after_inference(scene_snap, tracks)
+                        except Exception:
+                            moves = []
+                            logger.debug("scene motion fusion failed", exc_info=True)
+                        if bool(getattr(config.scene_motion, "movement_alerts", True)):
+                            cam_state = getattr(scene_snap.motion.state, "value",
+                                                str(scene_snap.motion.state))
+                            for m in moves:
+                                net, _ = m.path_stats(analyzer.tracker.config.window_s,
+                                                      m.last_seen)
+                                logger.info(
+                                    "MOVEMENT_ALERT camera=%s motion_track=%s state=%s "
+                                    "net_travel_px=%.0f camera_state=%s",
+                                    camera_id, m.track_id, m.state.value, net, cam_state,
+                                )
+                                try:
+                                    self.mqtt_service.publish_movement(
+                                        camera_id=camera_id,
+                                        state=m.state.value,
+                                        track_id=m.track_id,
+                                        bbox=m.bbox,
+                                        net_travel_px=net,
+                                        camera_state=cam_state,
+                                    )
+                                except Exception:
+                                    logger.debug("movement publish failed", exc_info=True)
+                self.last_tracks[camera_id] = track_dicts
                 last_pipe_log = self.last_detection_pipeline_log.get(camera_id, 0.0)
                 if current_time - last_pipe_log >= 10.0:
                     raw_best_conf = max((d.get("confidence", 0.0) for d in detections_raw), default=0.0)
@@ -1655,6 +1887,13 @@ class DetectorWorker:
                     )
                     continue
                 
+                # A distant object we cannot classify is a contact, not an
+                # intruder. Log it and wait for it to resolve rather than
+                # claiming a human we have not actually identified.
+                if not confirmed_human:
+                    _log_gate("awaiting_human_confirmation")
+                    continue
+
                 # Create event
                 self._create_event(camera, detections, config)
                 self.last_event_time[camera_id] = current_time

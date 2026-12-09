@@ -84,7 +84,8 @@ export const CameraSettingsTab: React.FC<CameraSettingsTabProps> = ({ settings, 
           onChange={(e) => onChange({ ...settings, detection: { ...settings.detection, inference_backend: e.target.value as Settings['detection']['inference_backend'] } })}
           className="w-full px-3 py-2.5 bg-surface1 border border-border rounded-lg text-text text-sm"
         >
-          <option value="auto">Auto (TensorRT → OpenVINO → ONNX → CPU)</option>
+          <option value="auto">Auto (Hailo → TensorRT → OpenVINO → ONNX → CPU)</option>
+          <option value="hailo">Hailo (Raspberry Pi AI HAT+)</option>
           <option value="openvino">OpenVINO (Intel iGPU/NPU)</option>
           <option value="tensorrt">TensorRT (NVIDIA GPU)</option>
           <option value="onnx">ONNX</option>
