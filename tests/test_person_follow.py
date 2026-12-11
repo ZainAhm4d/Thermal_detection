@@ -225,3 +225,135 @@ def test_sweep_is_stopped_if_running_while_following():
     c.mode = FOLLOW
     c.last_seen = 1.0
     assert c.update(1.5, 0.0, False, 0.0, [], None, sweeping=1).stop
+
+def test_sweep_reverses_within_end_tolerance():
+    # regression: the limit watchdog stops ~0.5 deg before the end; that must count as
+    # "at the end" (it used to park there, asking for a sweep the motor refused)
+    c = make()
+    d = c.update(1.0, 89.2, False, 0.0, [], None)
+    assert d.sweep == -1
+    c2 = make()
+    c2.scan_dir = -1
+    assert c2.update(1.0, -89.4, False, 0.0, [], None).sweep == 1
+
+
+# ---------------------------------------------------------------- tilt (up / down)
+def tperson(cx, cy, w=20, h=60):
+    return {"id": 1, "bbox": [int(cx - w / 2), int(cy - h / 2), int(cx + w / 2), int(cy + h / 2)]}
+
+
+def make_tilt(**kw):
+    return make(**{"frame_height": 480, "tilt_view_sign": 1, "tilt_speed_deg_s": 5.0, **kw})
+
+
+def test_tilt_off_without_calibration():
+    c = make()                                                   # tilt_view_sign 0: unknown
+    assert c.update(5.0, 0.0, False, 1.0, [tperson(320, 440)], 4.9).tilt_deg is None
+
+
+def test_tilt_down_when_person_leaves_at_the_bottom():
+    c = make_tilt()
+    d = c.update(5.0, 0.0, False, 1.0, [tperson(320, 430)], 4.9)
+    assert d.move_deg is None and d.tilt_deg is not None and d.tilt_deg < 0
+
+
+def test_tilt_up_when_person_leaves_at_the_top():
+    c = make_tilt()
+    d = c.update(5.0, 0.0, False, 1.0, [tperson(320, 50)], 4.9)
+    assert d.tilt_deg is not None and d.tilt_deg > 0
+    assert d.tilt_deg <= c.cfg.tilt_max_deg
+
+
+def test_no_tilt_when_vertically_centred_or_while_panning():
+    c = make_tilt()
+    assert c.update(5.0, 0.0, False, 1.0, [tperson(320, 260)], 4.9).tilt_deg is None
+    c2 = make_tilt()
+    d = c2.update(5.0, 0.0, False, 1.0, [tperson(560, 440)], 4.9)    # far right AND low
+    assert d.move_deg is not None and d.tilt_deg is None             # pan first, tilt later
+
+
+def test_tilt_reversed_mount_and_limit():
+    c = make_tilt(tilt_view_sign=-1)
+    assert c.update(5.0, 0.0, False, 1.0, [tperson(320, 50)], 4.9).tilt_deg < 0
+    c2 = make_tilt()
+    d = c2.update(5.0, 0.0, False, 1.0, [tperson(320, 50)], 4.9, tilt_angle=15.0)
+    assert d.tilt_deg is None and any("tilt limit" in e for e in d.events)
+
+
+# ---------------------------------------------------------------- never stuck
+def test_target_that_never_moves_is_given_up_and_ignored():
+    c = make(static_timeout_s=30.0)
+    t = 5.0
+    c.update(t, 0.0, False, 1.0, [person(330)], t - 0.1)
+    while t < 40.0:
+        t += 1.0
+        d = c.update(t, 0.0, False, 1.0, [person(330)], t - 0.1)
+        if c.mode == SCAN:
+            break
+    assert c.mode == SCAN and any("has not moved" in e for e in d.events)
+    assert d.sweep is None                                       # starts sweeping next update
+    # the same object at the same direction is ignored now: no stop, no follow
+    d = c.update(t + 1, 0.0, False, 1.0, [person(330)], t + 0.9)
+    assert c.mode == SCAN and d.sweep is not None
+    # a person somewhere else is still followed
+    d = c.update(t + 2, 0.0, False, 1.0, [person(560)], t + 1.9)
+    assert c.mode == FOLLOW
+
+
+def test_moving_person_is_not_given_up():
+    c = make(static_timeout_s=30.0)
+    for i in range(40):
+        # person walks: the motor follows them, so the bearing keeps changing
+        c.update(5.0 + i, i * 1.0, False, 1.0, [person(330)], 4.9 + i)
+    assert c.mode == FOLLOW
+
+
+def test_shift_tracks_moves_y_too():
+    import numpy as np
+
+    class S:
+        def __init__(self):
+            self.mean = np.array([100.0, 50, 0.5, 60, 0, 0, 0, 0])
+            self._tlwh = np.array([90.0, 20, 20, 60])
+
+    class T:
+        tracked_stracks = [S()]
+        lost_stracks = []
+
+    t = T()
+    shift_tracks(t, 0, 25)
+    assert t.tracked_stracks[0].mean[1] == 75 and t.tracked_stracks[0]._tlwh[1] == 45
+
+
+def test_thermal_picture_is_told_apart_from_webcam_colour():
+    import numpy as np
+    from person_follow import is_thermal_like
+
+    rng = np.random.default_rng(0)
+    g = rng.integers(40, 200, (480, 640), dtype=np.uint8)
+    grey = np.dstack([g, g, g])
+    colour = rng.integers(0, 255, (480, 640, 3), dtype=np.uint8)
+    assert is_thermal_like(grey) and not is_thermal_like(colour)
+
+
+def test_relay_off_is_retried_until_confirmed():
+    import pan_control
+
+    pc = pan_control.PanController.__new__(pan_control.PanController)
+    pc.dry_run, pc.verbose = False, False
+
+    class Ser:
+        def reset_input_buffer(self):
+            pass
+
+    pc.ser = Ser()
+    replies = iter(["Rel\x8ay 2 O", "", "garbage", "", "Relay 2 OFF"])
+    sent = []
+
+    def fake_send(cmd):
+        sent.append(cmd)
+        return "" if cmd == "alloff" else next(replies)
+
+    pc._send = fake_send
+    assert pc._ensure_off(2)
+    assert sent.count("2off") == 5 and "alloff" in sent

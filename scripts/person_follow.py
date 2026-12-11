@@ -3,35 +3,31 @@ Auto scan + person follow for the pan motor, driven by the thermal camera.
 
 Behaviour
 ---------
-SCAN    No person: the motor steps left/right across the 180 deg range
-        (-90 .. +90). The scope's view is very narrow (6.2 deg at zoom x1) and
-        the motor turns ~9 deg/s, so the picture smears while it moves; the
-        scan therefore makes SHORT STEPS (~2.2 deg, ~0.25 s) with short stops
-        (~0.6 s) - nearly continuous, about 70 s per 180 deg. At each end it
-        reverses. Tune with --scan-step / --dwell / --settle.
-FOLLOW  A confirmed person is seen: scanning stops and the motor makes small
-        moves to keep that person in the centre of the picture. If they walk
-        left, the motor turns left; right -> right.
+SCAN    No person: the motor holds LEFT/RIGHT on and sweeps smoothly from one
+        end of the 180 deg range (-90 .. +90) to the other, then reverses, forever.
+        A possible person seen in 2 frames stops the sweep (VERIFY on still frames).
+        A watchdog restarts the sweep if the motor is ever idle for 3 s while scanning.
+FOLLOW  A confirmed person: small LEFT/RIGHT moves keep them in the centre. When
+        they are centred sideways but leaving the picture UP or DOWN, the motor
+        also tilts (only then; +/-15 deg from start-up, back to start on exit).
+        A "person" that has not moved at all for 30 s (tree, post) is given up and
+        that direction ignored for 2 min, so the scan never stays stuck on it.
 LOST    The person is not seen for `lost_s` seconds -> back to SCAN.
 
-Only the LEFT/RIGHT relays are used (via pan_control.PanController, which
-enforces the +/-90 deg limit, confirms every relay command, auto-centres on
-start and saves the position).
-
-Detection = person_tracker.PersonTracker (same model and thresholds as
-usb_camera_viewer.py --detect). Frames taken while the motor moves (or just
-after) are skipped; after each move the tracker's boxes are shifted by the
-known picture shift so the person keeps their ID.
+Motor via pan_control.PanController: +/-90 deg pan limit, every relay command
+confirmed (OFF retried until confirmed), auto-centre on start, position saved.
+Camera: found automatically (the USB capture adapter, not the laptop webcam).
+Calibration (direction, field of view, tilt speed) runs automatically the first time.
 
 Usage
 -----
-    python scripts/person_follow.py                  # live: scope on camera 1, motor on COM5
-    python scripts/person_follow.py --camera 0
+    python scripts/person_follow.py                  # everything automatic
+    python scripts/person_follow.py --record         # record from the start (recordings/)
+    python scripts/person_follow.py --calibrate      # re-measure (scene with detail; moves ~1 deg)
+    python scripts/person_follow.py --no-tilt        # never move up/down
     python scripts/person_follow.py --no-motor       # camera + detection, motor simulated
-    python scripts/person_follow.py --calibrate      # check direction + pixels/degree (needs a
-                                                      # static scene; moves the motor ~1 deg)
+    python scripts/person_follow.py --camera 1 --port COM6   # force camera / port
 Keys in the window: q / Esc = quit,  space = pause / resume the motor,  r = record on/off.
-    python scripts/person_follow.py --record          # record from the start (recordings/)
 While the motor turns the window holds the last sharp picture. If the scope sends no
 video (blue "No Signal" screen) the motor stops until the picture returns.
 Events are logged to scripts/person_follow.log.
@@ -56,7 +52,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
 
-from pan_control import LIMIT_DEG, SPEED, PanController  # noqa: E402
+from pan_control import END_TOL_DEG, LIMIT_DEG, MAX_TILT_PULSE_S, SPEED, PanController  # noqa: E402
 
 CALIB_FILE = Path(__file__).with_name(".follow_calib.json")
 LOG_FILE = Path(__file__).with_name("person_follow.log")
@@ -68,6 +64,79 @@ def is_no_signal(frame) -> bool:
     small = cv2.resize(frame, (64, 48))
     b, g, r = (float(small[..., i].mean()) for i in range(3))
     return b > 120 and b - max(g, r) > 80
+
+
+def is_thermal_like(frame) -> bool:
+    """Thermal scope pictures are (almost) grey; a normal webcam picture has colour."""
+    small = cv2.resize(frame, (64, 48)).astype(np.int16)
+    b, g, r = small[..., 0], small[..., 1], small[..., 2]
+    spread = np.maximum(np.maximum(abs(b - g), abs(g - r)), abs(b - r))
+    return float(spread.mean()) < 12 and float(small.std()) > 2
+
+
+WEBCAM_WORDS = ("webcam", "integrated", "hd uvc", "facetime", "ir camera", "virtual", "obs")
+
+
+def video_device_names() -> List[str]:
+    """DirectShow video devices in the order OpenCV numbers them (Windows only)."""
+    if sys.platform != "win32":
+        return []
+    try:
+        import re
+        import subprocess
+
+        import imageio_ffmpeg
+        r = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-list_devices", "true",
+                            "-f", "dshow", "-i", "dummy"], capture_output=True, text=True,
+                           errors="ignore", timeout=15)
+        return re.findall(r'"([^"]+)" \(video\)', r.stderr)
+    except Exception:
+        return []
+
+
+def _open_camera(index: int):
+    backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
+    cap = cv2.VideoCapture(index, backend)
+    if not cap.isOpened():
+        cap.release()
+        return None, None
+    frame = None
+    for _ in range(10):                     # the first frames can be black
+        ok, f = cap.read()
+        if ok and f is not None:
+            frame = f
+    if frame is None:
+        cap.release()
+        return None, None
+    return cap, frame
+
+
+def find_camera(max_index: int = 6):
+    """Find the scope's capture adapter. Returns (index, name, open VideoCapture).
+
+    1. by name: the first video device that is not a laptop webcam ("USB Video",
+       capture dongles...), confirmed by opening it;
+    2. otherwise by picture: try every camera number and take one showing a grey
+       (thermal) picture or the adapter's blue "No Signal" screen."""
+    names = video_device_names()
+    for i, name in enumerate(names):
+        if any(w in name.lower() for w in WEBCAM_WORDS):
+            continue
+        cap, _ = _open_camera(i)
+        if cap is not None:
+            return i, name, cap
+    for i in range(max_index):
+        if i < len(names) and any(w in names[i].lower() for w in WEBCAM_WORDS):
+            continue
+        cap, frame = _open_camera(i)
+        if cap is None:
+            continue
+        if is_thermal_like(frame) or is_no_signal(frame):
+            return i, (names[i] if i < len(names) else f"camera {i}"), cap
+        cap.release()
+    found = ", ".join(f"{i}={n}" for i, n in enumerate(names)) or "none"
+    raise SystemExit(f"Scope camera not found (video devices: {found}). Is the USB capture "
+                     "adapter plugged in? You can also pass --camera N.")
 
 
 SCAN, VERIFY, FOLLOW = "SCAN", "VERIFY", "FOLLOW"
@@ -92,6 +161,7 @@ def attach_raw_capture(tracker) -> None:
 @dataclass
 class FollowConfig:
     frame_width: int = 640
+    frame_height: int = 480
     hfov_deg: float = 6.2            # SKUA LR horizontal field of view at zoom x1
     view_sign: int = 1               # +1: motor RIGHT turns the view right; -1 if mounted reversed
     limit_deg: float = LIMIT_DEG     # +/- pan limit
@@ -119,13 +189,30 @@ class FollowConfig:
     min_move_deg: float = 0.6        # shortest move the motor makes (pan_control ignores
                                      # pulses < 0.05 s = ~0.5 deg); smaller ones are rounded up
     lost_s: float = 3.0              # no person this long -> back to scan
+    end_tol_deg: float = END_TOL_DEG # sweep: this close to the limit counts as "at the end"
+    # tilt (UP/DOWN), only while following a person who is leaving the picture up/down
+    tilt_enabled: bool = True
+    tilt_view_sign: int = 0          # from calibration: +1 relay UP turns the view up (0 = unknown: off)
+    tilt_speed_deg_s: float = 0.0    # from calibration
+    tilt_deadband_frac: float = 0.22 # |vertical offset| below this fraction of the height: no tilt
+    tilt_gain: float = 0.7
+    tilt_max_deg: float = 1.0        # largest single tilt move
+    tilt_min_deg: float = 0.2
+    tilt_limit_deg: float = 15.0     # +/- from the tilt at start-up
+    # never get stuck on something that does not move (a tree the detector likes)
+    static_timeout_s: float = 30.0   # target has not moved this long -> resume scanning (0 = never)
+    static_ignore_s: float = 120.0   # ...and ignore that direction for this long
+
+    @property
+    def tilt_ready(self) -> bool:
+        return self.tilt_enabled and self.tilt_view_sign != 0 and self.tilt_speed_deg_s > 0
 
     @staticmethod
     def load(**overrides) -> "FollowConfig":
         cfg = FollowConfig()
         if CALIB_FILE.exists():
             data = json.loads(CALIB_FILE.read_text())
-            for k in ("hfov_deg", "view_sign"):
+            for k in ("hfov_deg", "view_sign", "tilt_view_sign", "tilt_speed_deg_s"):
                 if k in data:
                     setattr(cfg, k, type(getattr(cfg, k))(data[k]))
         for k, v in overrides.items():
@@ -140,6 +227,7 @@ class Decision:
     move_deg: Optional[float] = None   # motor angle change, + = RIGHT
     sweep: Optional[int] = None        # start holding the motor: +1 RIGHT, -1 LEFT
     stop: bool = False                 # stop the running sweep now
+    tilt_deg: Optional[float] = None   # tilt change, + = UP (relay 3)
     events: List[str] = field(default_factory=list)
 
 
@@ -165,7 +253,10 @@ class FollowController:
         self._cand_times: list = []              # capture times of sweep frames with a possible person
         self._last_cand_t = float("-inf")
         self._ignore_until = float("-inf")
-        self._verify_started = False
+        self.ignored_bearings: list = []         # (pan bearing deg, until) of things that never moved
+        self._static_since = float("-inf")
+        self._static_bearing: Optional[float] = None
+        self._tilt_at_limit = False
 
     # A box that stays at the same SCREEN position after the camera turned is
     # not in the scene: it is part of the scope's on-screen overlay (HUD).
@@ -187,6 +278,20 @@ class FollowController:
     def ppd(self, zoom: float) -> float:
         return self.cfg.frame_width / self.cfg.hfov_deg * zoom
 
+    def bearing(self, cx: float, angle: float, zoom: float) -> float:
+        """Pan angle (motor degrees) that would put picture column cx in the centre."""
+        return angle + self.cfg.view_sign * (cx - self.cfg.frame_width / 2.0) / self.ppd(zoom)
+
+    IGNORE_BEARING_DEG = 1.5
+
+    def _drop_ignored(self, dets, angle: float, zoom: float, t: float):
+        self.ignored_bearings = [b for b in self.ignored_bearings if t < b[1]]
+        if not self.ignored_bearings:
+            return dets
+        return [d for d in dets
+                if all(abs(self.bearing(self._centre(d)[0], angle, zoom) - b) > self.IGNORE_BEARING_DEG
+                       for b, _ in self.ignored_bearings)]
+
     def fresh(self, det_t: Optional[float], busy: bool, idle_since: float) -> bool:
         return (not busy) and det_t is not None and det_t >= idle_since + self.cfg.settle_s
 
@@ -201,14 +306,16 @@ class FollowController:
 
     def update(self, now: float, angle: float, busy: bool, idle_since: float,
                dets, det_t: Optional[float], zoom: float = 1.0,
-               sweeping: Optional[int] = None, cands=None, cand_t: Optional[float] = None) -> Decision:
+               sweeping: Optional[int] = None, cands=None, cand_t: Optional[float] = None,
+               tilt_angle: float = 0.0) -> Decision:
         """sweeping: +1/-1 while the motor is held on (sweep), else None.
-        cands/cand_t: raw detections [(box, conf), ...] of the newest processed frame."""
+        cands/cand_t: raw detections [(box, conf), ...] of the newest processed frame.
+        tilt_angle: current tilt relative to start-up (+ = up)."""
         cfg, out = self.cfg, Decision()
         new_view = self.fresh(det_t, busy or sweeping is not None, idle_since) and det_t > self._last_det_t
         if new_view:
             self._last_det_t = det_t
-            dets = self._drop_overlay(dets or [], det_t)
+            dets = self._drop_ignored(self._drop_overlay(dets or [], det_t), angle, zoom, det_t)
             if dets and self._pre_move is not None:
                 px, py, shift = self._pre_move
                 if abs(shift) >= self.OVERLAY_MIN_SHIFT_PX:
@@ -226,9 +333,12 @@ class FollowController:
                 d = self._pick(dets)
                 self.target_box = d["bbox"]
                 self.target_x = (d["bbox"][0] + d["bbox"][2]) / 2.0
+                if det_t - self.last_seen > cfg.lost_s:
+                    self._static_bearing = None   # "not moving" only counts while watched
                 self.last_seen = det_t
                 if self.mode != FOLLOW:
                     self.mode = FOLLOW
+                    self._static_bearing = None
                     out.events.append(f"person found at {angle:+.1f} deg -> FOLLOW")
 
         if self.mode == FOLLOW and now - self.last_seen > cfg.lost_s:
@@ -253,8 +363,20 @@ class FollowController:
         if self.mode == FOLLOW:
             if not (new_view and dets):
                 return out                       # act only on a new, post-move view
+            # never stay forever on something that does not move (tree, pole...)
+            b = self.bearing(self.target_x, angle, zoom)
+            if self._static_bearing is None or abs(b - self._static_bearing) > 0.5:
+                self._static_bearing, self._static_since = b, det_t
+            elif cfg.static_timeout_s and det_t - self._static_since > cfg.static_timeout_s:
+                self.ignored_bearings.append((b, now + cfg.static_ignore_s))
+                self.mode, self.target_x, self.target_box = SCAN, None, None
+                self._static_bearing = None
+                out.events.append(f"target at {b:+.1f} deg has not moved for {cfg.static_timeout_s:.0f}s: "
+                                  f"ignoring that direction for {cfg.static_ignore_s:.0f}s, scanning")
+                return out
             off_px = self.target_x - cfg.frame_width / 2.0
             if abs(off_px) <= cfg.deadband_frac * cfg.frame_width:
+                out.tilt_deg = self._tilt(tilt_angle, zoom, out)   # centred sideways: check up/down
                 return out
             view_deg = cfg.gain * off_px / ppd
             view_deg = max(-cfg.max_follow_deg, min(cfg.max_follow_deg, view_deg))
@@ -266,6 +388,7 @@ class FollowController:
                 out.events.append("at pan limit: cannot follow further")
             self._at_limit = at_limit
             if abs(deg) < cfg.min_move_deg:
+                out.tilt_deg = self._tilt(tilt_angle, zoom, out)
                 return out
             shift = deg * cfg.view_sign * ppd
             cx, cy = self._centre({"bbox": self.target_box})
@@ -295,13 +418,38 @@ class FollowController:
             out.move_deg = self.scan_dir * mv
         return out
 
+    def _tilt(self, tilt_angle: float, zoom: float, out: Decision) -> Optional[float]:
+        """Tilt to keep the target vertically in view (only called while following,
+        when no pan move is needed). Returns tilt degrees (+ = UP) or None."""
+        cfg = self.cfg
+        if not cfg.tilt_ready or self.target_box is None:
+            return None
+        x1, y1, x2, y2 = self.target_box
+        if (y2 - y1) > 0.8 * cfg.frame_height:          # fills the picture: nothing to gain
+            return None
+        off_y = (y1 + y2) / 2.0 - cfg.frame_height / 2.0  # + = person low in the picture
+        if abs(off_y) <= cfg.tilt_deadband_frac * cfg.frame_height:
+            return None
+        view_up = -cfg.tilt_gain * off_y / self.ppd(zoom)  # person low -> look down
+        view_up = max(-cfg.tilt_max_deg, min(cfg.tilt_max_deg, view_up))
+        if abs(view_up) < cfg.tilt_min_deg:
+            view_up = cfg.tilt_min_deg * (1 if view_up > 0 else -1)
+        deg = view_up * cfg.tilt_view_sign
+        lim = cfg.tilt_limit_deg
+        deg = max(-lim - tilt_angle, min(lim - tilt_angle, deg))
+        at_limit = abs(deg) < cfg.tilt_min_deg
+        if at_limit and not self._tilt_at_limit:
+            out.events.append("at tilt limit: cannot follow further up/down")
+        self._tilt_at_limit = at_limit
+        return None if at_limit else deg
+
     def _sweep(self, now, angle, sweeping, dets, det_t, cands, cand_t, out: Decision) -> Decision:
         """Continuous scan: hold the motor to the end, reverse, repeat. Stop on a
         possible person (seen in cand_hits recent frames) and confirm it while still."""
         cfg = self.cfg
         if sweeping is None:
             remaining = (cfg.limit_deg - angle) if self.scan_dir > 0 else (angle + cfg.limit_deg)
-            if remaining < cfg.min_move_deg:
+            if remaining < cfg.end_tol_deg:
                 self.scan_dir = -self.scan_dir
                 out.events.append(f"sweep: {'right' if self.scan_dir < 0 else 'left'} end "
                                   f"({angle:+.1f} deg), reversing")
@@ -312,7 +460,8 @@ class FollowController:
         if cand_t is not None and cand_t > self._last_cand_t:
             self._last_cand_t = cand_t
             hits = [{"bbox": b} for b, c in (cands or []) if c >= cfg.cand_conf]
-            if hits and cand_t >= self._ignore_until and self._drop_overlay(hits, cand_t):
+            hits = self._drop_ignored(self._drop_overlay(hits, cand_t), angle, 1.0, cand_t)
+            if hits and cand_t >= self._ignore_until:
                 self._cand_times.append(cand_t)
         self._cand_times = [t for t in self._cand_times if now - t <= cfg.cand_window_s]
         confirmed = bool(dets) and det_t is not None and det_t >= self._ignore_until
@@ -325,18 +474,20 @@ class FollowController:
 
 
 # --------------------------------------------------------------------------- tracker shift
-def shift_tracks(byte_tracker, dx: float) -> None:
-    """Move every ByteTrack track by dx pixels (known camera pan), so a person
-    keeps the same ID after the motor turns instead of looking like a new one."""
-    if not dx:
+def shift_tracks(byte_tracker, dx: float, dy: float = 0.0) -> None:
+    """Move every ByteTrack track by (dx, dy) pixels (known camera pan / tilt), so a
+    person keeps the same ID after the motor turns instead of looking like a new one."""
+    if not dx and not dy:
         return
     for s in list(getattr(byte_tracker, "tracked_stracks", [])) + \
              list(getattr(byte_tracker, "lost_stracks", [])):
         try:
             if getattr(s, "mean", None) is not None:
                 s.mean[0] += dx
+                s.mean[1] += dy
             if getattr(s, "_tlwh", None) is not None:
                 s._tlwh[0] += dx
+                s._tlwh[1] += dy
         except Exception:
             pass
 
@@ -355,6 +506,9 @@ class MotorWorker:
         self.paused = False
         self.moves = 0
         self.sweeps = 0
+        self.tilt_angle = 0.0             # relative to start-up, + = up (time-based estimate)
+        self.tilt_speed = 0.0             # deg/s, from calibration (0 = tilt unavailable)
+        self.tilts = 0
 
     @property
     def angle(self) -> float:
@@ -423,6 +577,27 @@ class MotorWorker:
             self.idle_since = time.time()
             self.busy = False
 
+    def tilt_move(self, deg: float) -> bool:
+        """Tilt by deg (+ = UP) in the background. Needs a calibrated tilt speed."""
+        if self.busy or self.paused or self.sweeping is not None or self.tilt_speed <= 0:
+            return False
+        self.busy = True
+        threading.Thread(target=self._tilt_run, args=(deg,), daemon=True).start()
+        return True
+
+    def _tilt_run(self, deg: float) -> None:
+        try:
+            d = "up" if deg > 0 else "down"
+            secs = abs(deg) / self.tilt_speed
+            on = self.pan.tilt_pulse(d, secs) if self.pan else (time.sleep(secs) or secs)
+            self.tilt_angle += (1 if deg > 0 else -1) * on * self.tilt_speed
+            self.tilts += 1
+        except Exception as exc:
+            print(f"Motor error (tilt): {exc}", flush=True)
+        finally:
+            self.idle_since = time.time()
+            self.busy = False
+
     def close(self, return_to_center: bool = True) -> None:
         while self.busy:
             time.sleep(0.05)
@@ -431,6 +606,14 @@ class MotorWorker:
             try:
                 if return_to_center:
                     self.pan.goto(0.0)
+                    # tilt back to where it was at start-up
+                    while abs(self.tilt_angle) > 0.3 and self.tilt_speed > 0:
+                        secs = min(MAX_TILT_PULSE_S, abs(self.tilt_angle) / self.tilt_speed)
+                        d = "down" if self.tilt_angle > 0 else "up"
+                        on = self.pan.tilt_pulse(d, secs)
+                        if on <= 0:
+                            break
+                        self.tilt_angle += (on if d == "up" else -on) * self.tilt_speed
             finally:
                 self.pan.close()
 
@@ -444,11 +627,13 @@ class Detector:
     caused since the previous processed frame, so a person keeps the same ID
     while the camera turns (sweeps and short moves alike)."""
 
-    def __init__(self, tracker, is_valid, prep=None, px_per_motor_deg=None):
+    def __init__(self, tracker, is_valid, prep=None, px_per_motor_deg=None, px_per_tilt_deg=None):
         self.tracker = tracker
         self.prep = prep                   # e.g. blank the scope HUD before detection
         self.is_valid = is_valid           # f(capture_time) -> bool
         self.px_per_motor_deg = px_per_motor_deg   # f(zoom) -> picture px per motor deg (signed)
+        self.px_per_tilt_deg = px_per_tilt_deg     # f(zoom) -> picture px per tilt deg (signed)
+        self._prev_tilt = None
         attach_raw_capture(tracker)
         self._lock = threading.Lock()
         self._frame = None
@@ -461,9 +646,9 @@ class Detector:
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
-    def submit(self, frame, t_capture: float, angle: float = 0.0) -> None:
+    def submit(self, frame, t_capture: float, angle: float = 0.0, tilt: float = 0.0) -> None:
         with self._lock:
-            self._frame = (frame, t_capture, angle)
+            self._frame = (frame, t_capture, angle, tilt)
         self._new.set()
 
     def _loop(self) -> None:
@@ -476,13 +661,15 @@ class Detector:
                 item, self._frame = self._frame, None
             if item is None or not self.is_valid(item[1]):
                 continue
-            frame, t_cap, angle = item
+            frame, t_cap, angle, tilt = item
             zoom = self.tracker.zoom or 1
+            dx = dy = 0.0
             if self._prev_angle is not None and self.px_per_motor_deg is not None:
-                # turning one way slides the picture the other way
-                shift_tracks(self.tracker.tracker,
-                             -(angle - self._prev_angle) * self.px_per_motor_deg(zoom))
-            self._prev_angle = angle
+                dx = -(angle - self._prev_angle) * self.px_per_motor_deg(zoom)   # turn right: slides left
+            if self._prev_tilt is not None and self.px_per_tilt_deg is not None:
+                dy = (tilt - self._prev_tilt) * self.px_per_tilt_deg(zoom)        # look up: slides down
+            shift_tracks(self.tracker.tracker, dx, dy)
+            self._prev_angle, self._prev_tilt = angle, tilt
             try:
                 dets = self.tracker.update(self.prep(frame) if self.prep else frame, t_cap - self._t0)
                 raw = list(getattr(self.tracker, "last_raw", []))
@@ -522,7 +709,7 @@ def measure_shift(a, b, min_score: float = 0.6, min_std: float = 6.0):
 
     Patches are taken from the upper scene area (clear of the SKUA's bottom bar and
     battery icon). Only well-matched, textured patches count, and only those that
-    agree with the majority (within 8 px) are returned."""
+    agree with the majority in both directions (within 8 px) are returned."""
     h, w = a.shape[:2]
     pw, ph = w // 5, h // 5
     found = []
@@ -539,11 +726,23 @@ def measure_shift(a, b, min_score: float = 0.6, min_std: float = 6.0):
     if not found:
         return []
     mdx = np.median([f[0] for f in found])
-    return [f for f in found if abs(f[0] - mdx) <= 8]
+    mdy = np.median([f[1] for f in found])
+    return [f for f in found if abs(f[0] - mdx) <= 8 and abs(f[1] - mdy) <= 8]
 
 
-def calibrate(cap, motor: MotorWorker, pulse_deg: float = 1.0) -> None:
-    """Turn right by pulse_deg and measure how far / which way the picture moved."""
+def load_calibration() -> dict:
+    try:
+        return json.loads(CALIB_FILE.read_text()) if CALIB_FILE.exists() else {}
+    except Exception:
+        return {}
+
+
+def calibrate(cap, motor: MotorWorker, pulse_deg: float = 1.0, tilt_s: float = 0.25) -> bool:
+    """Measure, from the picture, which way and how far the view moves:
+      pan:  RIGHT pulse_deg and back  -> view_sign, field of view
+      tilt: UP for tilt_s seconds and back DOWN -> tilt_view_sign, tilt speed (deg/s)
+    Results are merged into .follow_calib.json (a part that fails keeps its old values).
+    Returns True if anything was saved."""
     def grab():
         for _ in range(8):                  # flush the capture buffer
             cap.read()
@@ -551,46 +750,81 @@ def calibrate(cap, motor: MotorWorker, pulse_deg: float = 1.0) -> None:
         f = np.median(np.stack(frames), axis=0).astype(np.uint8)
         return cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), f.shape[1]
 
+    def wait():
+        while motor.busy:
+            time.sleep(0.02)
+        time.sleep(0.6)
+
+    def shift_of(a, b, what):
+        # Template-match scene patches (the scope's fixed on-screen markings would pull a
+        # whole-frame match towards "no shift", especially on low-detail scenes).
+        s = measure_shift(a, b)
+        if len(s) < 2:
+            print(f"  {what}: could not measure the shift ({len(s)} patch(es) matched) - point the "
+                  "camera at a scene with some detail (buildings, trees, horizon) and retry.")
+            return None
+        dx, dy = float(np.median([v[0] for v in s])), float(np.median([v[1] for v in s]))
+        print(f"  {what}: picture shift dx={dx:+.1f}px dy={dy:+.1f}px ({len(s)} patches agree)")
+        return dx, dy
+
+    data = load_calibration()
+    saved = False
+
+    # --- pan ---
     a, w = grab()
     motor.move(pulse_deg)
-    while motor.busy:
-        time.sleep(0.02)
-    time.sleep(0.6)
+    wait()
     b, _ = grab()
-    # Template-match scene patches (the scope's fixed on-screen markings would pull a
-    # whole-frame match towards "no shift", especially on low-detail scenes).
-    shifts = measure_shift(a, b)
-    if len(shifts) < 2:
-        print(f"Could not measure the shift ({len(shifts)} patch(es) matched): point the camera "
-              "at a scene with some detail and retry.")
-    else:
-        dx = float(np.median([s[0] for s in shifts]))
-        dy = float(np.median([s[1] for s in shifts]))
-        print(f"Picture shift after RIGHT {pulse_deg:.1f} deg: dx={dx:+.1f}px dy={dy:+.1f}px "
-              f"({len(shifts)} patches agree)")
-    if len(shifts) < 2 or abs(dx) < 3:
-        if len(shifts) >= 2:
-            print("Shift too small: did the motor move? Point the camera at more detail and retry.")
-    else:
-        view_sign = 1 if dx < 0 else -1      # view turning right slides the content left
-        hfov = w / (abs(dx) / pulse_deg)
-        CALIB_FILE.write_text(json.dumps({"view_sign": view_sign, "hfov_deg": round(hfov, 2),
-                                          "measured": time.strftime("%Y-%m-%d %H:%M")}))
-        print(f"Saved: view_sign={view_sign:+d} (motor RIGHT turns the view "
-              f"{'right' if view_sign > 0 else 'LEFT'}), field of view {hfov:.2f} deg "
-              f"(spec 6.2) -> {CALIB_FILE.name}")
+    r = shift_of(a, b, f"RIGHT {pulse_deg:.1f} deg")
     motor.move(-pulse_deg)
-    while motor.busy:
-        time.sleep(0.02)
+    wait()
+    if r and abs(r[0]) >= 3:
+        view_sign = 1 if r[0] < 0 else -1          # view turning right slides the content left
+        data.update(view_sign=view_sign, hfov_deg=round(w / (abs(r[0]) / pulse_deg), 2))
+        saved = True
+        print(f"  -> motor RIGHT turns the view {'right' if view_sign > 0 else 'LEFT'}, "
+              f"field of view {data['hfov_deg']:.2f} deg (spec 6.2)")
+    elif r:
+        print("  pan shift too small: did the motor move?")
+    ppd = w / float(data.get("hfov_deg", 6.2))      # picture px per degree
+
+    # --- tilt ---
+    if motor.pan is not None:
+        a, _ = grab()
+        on_up = motor.pan.tilt_pulse("up", tilt_s)
+        time.sleep(0.6)
+        b, _ = grab()
+        r = shift_of(a, b, f"UP {on_up:.2f} s")
+        motor.pan.tilt_pulse("down", on_up)         # back to where it was
+        time.sleep(0.3)
+        if r and abs(r[1]) >= 3 and on_up > 0:
+            # view turning up slides the content DOWN (dy > 0)
+            data.update(tilt_view_sign=1 if r[1] > 0 else -1,
+                        tilt_speed_deg_s=round(abs(r[1]) / ppd / on_up, 2))
+            saved = True
+            print(f"  -> relay UP turns the view {'up' if r[1] > 0 else 'DOWN'}, "
+                  f"tilt speed {data['tilt_speed_deg_s']:.2f} deg/s")
+        elif r:
+            print("  tilt shift too small: did the motor move up?")
+    if saved:
+        data["measured"] = time.strftime("%Y-%m-%d %H:%M")
+        CALIB_FILE.write_text(json.dumps(data))
+        print(f"Saved -> {CALIB_FILE.name}: {data}")
+    return saved
 
 
 # --------------------------------------------------------------------------- main
 def main() -> None:
     ap = argparse.ArgumentParser(description="Scan for people and follow them with the pan motor")
-    ap.add_argument("--camera", type=int, default=1, help="camera number (scope = 1)")
+    ap.add_argument("--camera", default="auto",
+                    help="camera number, or auto = find the scope's USB capture adapter (default)")
     ap.add_argument("--port", default="auto", help="Arduino COM port (default: find it)")
     ap.add_argument("--no-motor", action="store_true", help="simulate the motor (no serial)")
-    ap.add_argument("--calibrate", action="store_true", help="measure direction + field of view")
+    ap.add_argument("--calibrate", action="store_true",
+                    help="measure pan + tilt direction/speed from the picture and exit")
+    ap.add_argument("--no-auto-calibrate", action="store_true",
+                    help="do not calibrate automatically when no calibration is saved")
+    ap.add_argument("--no-tilt", action="store_true", help="never move up/down")
     ap.add_argument("--model", default="yolov8s-thermal")
     ap.add_argument("--thermal", action="store_true", help="thermal preprocessing")
     ap.add_argument("--backend", default="cpu")
@@ -616,29 +850,52 @@ def main() -> None:
                     help="record the raw camera picture (default: what the window shows, with boxes)")
     a = ap.parse_args()
 
-    backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
-    cap = cv2.VideoCapture(a.camera, backend)
-    if not cap.isOpened() or not cap.read()[0]:
-        raise SystemExit(f"Cannot open camera {a.camera} (is the scope plugged in? try "
-                         "python usb_camera_viewer.py --list)")
+    if str(a.camera).lower() == "auto":
+        cam_index, cam_name, cap = find_camera()
+    else:
+        cam_index, cam_name = int(a.camera), f"camera {a.camera}"
+        cap, _ = _open_camera(cam_index)
+        if cap is None:
+            raise SystemExit(f"Cannot open camera {a.camera} (is the scope plugged in? try "
+                             "--camera auto or python usb_camera_viewer.py --list)")
+    print(f"Camera: {cam_index} ({cam_name})")
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     motor = MotorWorker(a.port, use_motor=not a.no_motor)
-    if a.calibrate:
+    if motor.pan is not None:
+        print(f"Motor: {motor.pan.port}, pan {motor.angle:+.1f} deg")
+
+    calib = load_calibration()
+    need_calib = a.calibrate or (not a.no_auto_calibrate and motor.pan is not None and (
+        "view_sign" not in calib or (not a.no_tilt and "tilt_speed_deg_s" not in calib)))
+    if need_calib:
+        print("Calibrating (moves RIGHT 1 deg and back, UP a little and back)...")
         try:
-            calibrate(cap, motor)
-        finally:
+            ok, f = cap.read()
+            if ok and is_no_signal(f):
+                print("  no picture from the scope (blue No Signal screen): skipping calibration")
+            else:
+                calibrate(cap, motor)
+        except Exception as exc:
+            print(f"  calibration failed: {exc}")
+        if a.calibrate:
             motor.close(return_to_center=False)
             cap.release()
-        return
+            return
 
-    cfg = FollowConfig.load(frame_width=width, hfov_deg=a.hfov,
+    cfg = FollowConfig.load(frame_width=width, frame_height=height, hfov_deg=a.hfov,
                             view_sign=-1 if a.reverse else None, scan_step_frac=a.scan_step,
                             dwell_s=a.dwell, settle_s=a.settle, scan_mode=a.scan_mode)
+    if a.no_tilt:
+        cfg.tilt_enabled = False
+    motor.tilt_speed = cfg.tilt_speed_deg_s if cfg.tilt_ready else 0.0
     ctrl = FollowController(cfg)
     scan_txt = ("continuous sweep end to end" if cfg.scan_mode == "sweep" else
                 f"steps of {cfg.scan_step_frac * cfg.hfov_deg:.1f} deg, stop {cfg.settle_s + cfg.dwell_s:.1f} s")
+    tilt_txt = (f"follows up/down at {cfg.tilt_speed_deg_s:.1f} deg/s (+/-{cfg.tilt_limit_deg:.0f} deg)"
+                if cfg.tilt_ready else "OFF" + (" (not calibrated: run --calibrate)" if cfg.tilt_enabled else ""))
     print(f"Follow config: view {cfg.hfov_deg} deg, view_sign {cfg.view_sign:+d}, "
-          f"limits +/-{cfg.limit_deg:.0f} deg, scan: {scan_txt}")
+          f"limits +/-{cfg.limit_deg:.0f} deg, scan: {scan_txt}, tilt: {tilt_txt}")
 
     from person_tracker import PersonTracker
     tracker = PersonTracker(a.model, a.thermal, a.conf, a.backend, frame_rate=30,
@@ -654,7 +911,8 @@ def main() -> None:
 
         def prep(f):
             return mask_hud(f, hud_boxes(f.shape[1], f.shape[0]))
-    det = Detector(tracker, valid, prep, px_per_motor_deg=lambda z: cfg.view_sign * ctrl.ppd(z))
+    det = Detector(tracker, valid, prep, px_per_motor_deg=lambda z: cfg.view_sign * ctrl.ppd(z),
+                   px_per_tilt_deg=lambda z: cfg.tilt_view_sign * ctrl.ppd(z))
     from usb_camera_viewer import Recorder
     recorder = Recorder()
     start_recording = a.record
@@ -666,11 +924,12 @@ def main() -> None:
         log_f.write(line + "\n")
         log_f.flush()
 
-    log(f"start: camera {a.camera}, view {cfg.hfov_deg} deg, view_sign {cfg.view_sign:+d}, "
-        f"pan {motor.angle:+.1f} deg")
+    log(f"start: camera {cam_index} ({cam_name}), view {cfg.hfov_deg} deg, view_sign {cfg.view_sign:+d}, "
+        f"pan {motor.angle:+.1f} deg, tilt {'on' if cfg.tilt_ready else 'off'}")
     win = "Person follow"
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     last_sharp, no_signal, no_signal_since, last_status = None, False, 0.0, 0.0
+    last_activity = time.time()            # last time the motor was moving / busy
     print("Keys: q=quit  space=pause motor  r=record on/off")
     t_start = time.time()
     try:
@@ -680,8 +939,19 @@ def main() -> None:
                 break
             ok, frame = cap.read()
             if not ok:
-                log("camera read failed (cable unplugged?)")
-                break
+                # cable pulled / adapter reset: stop the motor and keep trying to reopen
+                motor.stop_sweep()
+                log("camera read failed (cable unplugged?): motor stopped, reconnecting...")
+                cap.release()
+                cap, quit_now = None, False
+                while cap is None and not quit_now:
+                    quit_now = (cv2.waitKey(500) & 0xFF) in (ord("q"), 27)
+                    if not quit_now:
+                        cap, _ = _open_camera(cam_index)
+                if quit_now:
+                    break
+                log("camera back")
+                continue
             now = time.time()
 
             # the capture adapter shows a blue "No Signal" screen when the scope sends nothing
@@ -694,20 +964,44 @@ def main() -> None:
                 log("no picture for 2 s: motor stopped until it returns")
 
             if not no_signal:
-                det.submit(frame, now, motor.angle)
+                det.submit(frame, now, motor.angle, motor.tilt_angle)
                 t_cap, dets, zoom, cands = det.result
                 d = ctrl.update(now, motor.angle, motor.busy, motor.idle_since, dets, t_cap, zoom,
-                                sweeping=motor.sweeping, cands=cands, cand_t=t_cap)
+                                sweeping=motor.sweeping, cands=cands, cand_t=t_cap,
+                                tilt_angle=motor.tilt_angle)
                 for e in d.events:
                     log(e)
                 if d.stop:
                     motor.stop_sweep()
-                if d.sweep is not None and motor.sweep(d.sweep):
-                    log(f"sweep {'RIGHT' if d.sweep > 0 else 'LEFT'} (motor) from {motor.angle:+.1f} deg")
+                if d.sweep is not None and not motor.busy and not motor.paused:
+                    if motor.sweep(d.sweep):
+                        log(f"sweep {'RIGHT' if d.sweep > 0 else 'LEFT'} (motor) from {motor.angle:+.1f} deg")
+                    else:
+                        # refused (already at that end) or the Arduino did not answer:
+                        # go the other way next time instead of asking again forever
+                        ctrl.scan_dir = -d.sweep
+                        log(f"sweep {'RIGHT' if d.sweep > 0 else 'LEFT'} refused at "
+                            f"{motor.angle:+.1f} deg: reversing")
                 if d.move_deg is not None:
                     motor.move(d.move_deg)
+                elif d.tilt_deg is not None and motor.tilt_move(d.tilt_deg):
+                    log(f"tilt {'UP' if d.tilt_deg > 0 else 'DOWN'} {abs(d.tilt_deg):.1f} deg "
+                        f"(tilt now ~{motor.tilt_angle + d.tilt_deg:+.1f})")
+
+                # Stall watchdog: while scanning the motor must be moving. If it has been
+                # idle for 3 s (any reason), restart the sweep in the other direction.
+                if motor.busy or motor.sweeping is not None or motor.paused or ctrl.mode != SCAN:
+                    last_activity = now
+                elif now - last_activity > 3.0:
+                    ctrl.scan_dir = -ctrl.scan_dir
+                    log(f"watchdog: scanning but motor idle for 3 s at {motor.angle:+.1f} deg: "
+                        f"restarting sweep {'RIGHT' if ctrl.scan_dir > 0 else 'LEFT'}")
+                    if motor.sweep(ctrl.scan_dir) or motor.sweep(-ctrl.scan_dir):
+                        ctrl.scan_dir = motor.sweeping or ctrl.scan_dir
+                    last_activity = now
             else:
                 dets = []
+                last_activity = now
 
             # Show a sharp picture: while the motor turns (and settles) the picture
             # smears, so hold the last still frame instead.
@@ -726,6 +1020,9 @@ def main() -> None:
                          motor.angle, (f"SWEEP {'>>' if sweep_dir > 0 else '<<'}  " if sweep_dir else
                                        "MOVING  " if not settled and not no_signal else "")
                          + f"det {det.fps:.0f}fps" + ("  PAUSED" if motor.paused else ""))
+            if abs(motor.tilt_angle) >= 0.1:
+                cv2.putText(shown, f"tilt {motor.tilt_angle:+.1f} deg", (10, 44),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
 
             if start_recording:
                 recorder.start((frame.shape[1], frame.shape[0]))
@@ -744,6 +1041,8 @@ def main() -> None:
                     f"det {det.fps:.0f}fps" + (", NO SIGNAL" if no_signal else "")
                     + (", PAUSED" if motor.paused else ""))
 
+            cv2.putText(shown, "q quit   space pause motor   r record on/off",
+                        (10, shown.shape[0] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
             cv2.imshow(win, shown)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
@@ -753,7 +1052,7 @@ def main() -> None:
                 if motor.paused:
                     motor.stop_sweep()
                 log("motor paused" if motor.paused else "motor resumed")
-            if key == ord("r"):
+            if key in (ord("r"), ord("R")):
                 if recorder.active:
                     recorder.stop()
                     log("recording stopped")
@@ -766,9 +1065,11 @@ def main() -> None:
             recorder.stop()
         det.close()
         motor.close(return_to_center=not a.stay)
-        cap.release()
+        if cap is not None:
+            cap.release()
         cv2.destroyAllWindows()
-        log(f"stopped. motor moves: {motor.moves}, final pan {motor.angle:+.1f} deg")
+        log(f"stopped. sweeps {motor.sweeps}, moves {motor.moves}, tilts {motor.tilts}, "
+            f"final pan {motor.angle:+.1f} deg, tilt {motor.tilt_angle:+.1f} deg")
         log_f.close()
 
 
