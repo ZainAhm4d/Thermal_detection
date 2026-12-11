@@ -74,3 +74,8 @@ data/models/
 
 # Model weights: allow the published final_model checkpoints
 !final_model/*.pt
+
+# pan motor estimated position (local machine state)
+scripts/.pan_state.json
+scripts/.follow_calib.json
+scripts/person_follow.log
