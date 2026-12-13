@@ -6,12 +6,13 @@ Behaviour
 SCAN    No person: the motor holds LEFT/RIGHT on and sweeps smoothly from one
         end of the 180 deg range (-90 .. +90) to the other, then reverses, forever.
         A possible person seen in 2 frames stops the sweep (VERIFY on still frames).
-        A watchdog restarts the sweep if the motor is ever idle for 3 s while scanning.
+        (--scan-mode steps = short steps with short stops instead.)
+        A watchdog restarts the scan if the motor is ever idle for 3 s while scanning.
 FOLLOW  A confirmed person: small LEFT/RIGHT moves keep them in the centre. When
         they are centred sideways but leaving the picture UP or DOWN, the motor
         also tilts (only then; +/-15 deg from start-up, back to start on exit).
-        A "person" that has not moved at all for 30 s (tree, post) is given up and
-        that direction ignored for 2 min, so the scan never stays stuck on it.
+        It stays on the person for as long as they are detected, also when they
+        stand still (--release-static S gives up on a target that never moves).
 LOST    The person is not seen for `lost_s` seconds -> back to SCAN.
 
 Motor via pan_control.PanController: +/-90 deg pan limit, every relay command
@@ -140,6 +141,7 @@ def find_camera(max_index: int = 6):
 
 
 SCAN, VERIFY, FOLLOW = "SCAN", "VERIFY", "FOLLOW"
+NO_SIGNAL_GRACE_S = 3.0      # blue "No Signal" shorter than this = a dropout during a step: hidden
 
 
 def attach_raw_capture(tracker) -> None:
@@ -199,8 +201,9 @@ class FollowConfig:
     tilt_max_deg: float = 1.0        # largest single tilt move
     tilt_min_deg: float = 0.2
     tilt_limit_deg: float = 15.0     # +/- from the tilt at start-up
-    # never get stuck on something that does not move (a tree the detector likes)
-    static_timeout_s: float = 30.0   # target has not moved this long -> resume scanning (0 = never)
+    # Optionally give up on a target that never moves (a tree the detector likes). OFF by
+    # default: a person standing still must stay tracked for as long as they are detected.
+    static_timeout_s: float = 0.0    # target has not moved this long -> resume scanning (0 = never)
     static_ignore_s: float = 120.0   # ...and ignore that direction for this long
 
     @property
@@ -825,6 +828,9 @@ def main() -> None:
     ap.add_argument("--no-auto-calibrate", action="store_true",
                     help="do not calibrate automatically when no calibration is saved")
     ap.add_argument("--no-tilt", action="store_true", help="never move up/down")
+    ap.add_argument("--release-static", type=float, default=None, metavar="SECONDS",
+                    help="give up on a target that has not moved at all for this long and scan on "
+                         "(default: never - stay on a tracked person)")
     ap.add_argument("--model", default="yolov8s-thermal")
     ap.add_argument("--thermal", action="store_true", help="thermal preprocessing")
     ap.add_argument("--backend", default="cpu")
@@ -885,7 +891,8 @@ def main() -> None:
 
     cfg = FollowConfig.load(frame_width=width, frame_height=height, hfov_deg=a.hfov,
                             view_sign=-1 if a.reverse else None, scan_step_frac=a.scan_step,
-                            dwell_s=a.dwell, settle_s=a.settle, scan_mode=a.scan_mode)
+                            dwell_s=a.dwell, settle_s=a.settle, scan_mode=a.scan_mode,
+                            static_timeout_s=a.release_static)
     if a.no_tilt:
         cfg.tilt_enabled = False
     motor.tilt_speed = cfg.tilt_speed_deg_s if cfg.tilt_ready else 0.0
@@ -929,6 +936,7 @@ def main() -> None:
     win = "Person follow"
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     last_sharp, no_signal, no_signal_since, last_status = None, False, 0.0, 0.0
+    last_good, long_loss, dropouts = None, False, 0      # last non-blue frame; >3 s loss; count
     last_activity = time.time()            # last time the motor was moving / busy
     print("Keys: q=quit  space=pause motor  r=record on/off")
     t_start = time.time()
@@ -954,14 +962,23 @@ def main() -> None:
                 continue
             now = time.time()
 
-            # the capture adapter shows a blue "No Signal" screen when the scope sends nothing
+            # The capture adapter shows a blue "No Signal" screen when the scope sends
+            # nothing - this happens for a moment during motor steps. Short dropouts are
+            # hidden (the last good picture stays on screen); only a long one is reported.
             blank = is_no_signal(frame)
             if blank != no_signal:
-                no_signal, no_signal_since = blank, now
-                log("NO SIGNAL from the scope" if blank else "scope picture back: resuming")
-            if no_signal and now - no_signal_since > 2.0 and motor.sweeping is not None:
+                if not blank and long_loss:
+                    log(f"scope picture back after {now - no_signal_since:.1f} s: resuming")
+                elif blank:
+                    dropouts += 1
+                no_signal, no_signal_since, long_loss = blank, now, False
+            if not blank:
+                last_good = frame
+            if no_signal and not long_loss and now - no_signal_since > NO_SIGNAL_GRACE_S:
+                long_loss = True
+                log(f"NO SIGNAL from the scope for {NO_SIGNAL_GRACE_S:.0f} s"
+                    + (": motor stopped until it returns" if motor.sweeping is not None else ""))
                 motor.stop_sweep()                 # don't sweep blind
-                log("no picture for 2 s: motor stopped until it returns")
 
             if not no_signal:
                 det.submit(frame, now, motor.angle, motor.tilt_angle)
@@ -995,9 +1012,16 @@ def main() -> None:
                 elif now - last_activity > 3.0:
                     ctrl.scan_dir = -ctrl.scan_dir
                     log(f"watchdog: scanning but motor idle for 3 s at {motor.angle:+.1f} deg: "
-                        f"restarting sweep {'RIGHT' if ctrl.scan_dir > 0 else 'LEFT'}")
-                    if motor.sweep(ctrl.scan_dir) or motor.sweep(-ctrl.scan_dir):
-                        ctrl.scan_dir = motor.sweeping or ctrl.scan_dir
+                        f"restarting scan {'RIGHT' if ctrl.scan_dir > 0 else 'LEFT'}")
+                    if cfg.scan_mode == "sweep":
+                        if motor.sweep(ctrl.scan_dir) or motor.sweep(-ctrl.scan_dir):
+                            ctrl.scan_dir = motor.sweeping or ctrl.scan_dir
+                    else:
+                        step = cfg.scan_step_frac * cfg.hfov_deg
+                        room = (cfg.limit_deg - motor.angle) if ctrl.scan_dir > 0 else (motor.angle + cfg.limit_deg)
+                        if room < cfg.min_move_deg:
+                            ctrl.scan_dir = -ctrl.scan_dir
+                        motor.move(ctrl.scan_dir * max(step, cfg.min_move_deg))
                     last_activity = now
             else:
                 dets = []
@@ -1007,9 +1031,16 @@ def main() -> None:
             # smears, so hold the last still frame instead.
             settled = valid(now)
             if no_signal:
-                shown = frame.copy()
-                cv2.putText(shown, "NO SIGNAL FROM SCOPE - motor stopped", (20, 60),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+                held = last_sharp if last_sharp is not None else last_good
+                if held is not None:
+                    shown = held.copy()                    # never show the blue screen
+                else:                                      # no picture yet since start-up
+                    shown = np.zeros_like(frame)
+                    cv2.putText(shown, "waiting for the scope picture...", (20, 60),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+                if long_loss:
+                    cv2.putText(shown, "NO SIGNAL FROM SCOPE (showing last picture)", (20, 60),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
             elif settled or last_sharp is None:
                 last_sharp = frame
                 shown = frame.copy()
@@ -1018,7 +1049,7 @@ def main() -> None:
             sweep_dir = motor.sweeping
             draw_overlay(shown, ctrl, dets if (settled or ctrl.mode == FOLLOW) and not no_signal else [],
                          motor.angle, (f"SWEEP {'>>' if sweep_dir > 0 else '<<'}  " if sweep_dir else
-                                       "MOVING  " if not settled and not no_signal else "")
+                                       "MOVING  " if not settled or motor.busy else "")
                          + f"det {det.fps:.0f}fps" + ("  PAUSED" if motor.paused else ""))
             if abs(motor.tilt_angle) >= 0.1:
                 cv2.putText(shown, f"tilt {motor.tilt_angle:+.1f} deg", (10, 44),
@@ -1029,7 +1060,8 @@ def main() -> None:
                 start_recording = False
                 log(f"recording to {recorder.out_path}")
             if recorder.active:
-                recorder.write(frame if a.record_clean else shown)
+                clean = last_good if (no_signal and last_good is not None) else frame
+                recorder.write(clean if a.record_clean else shown)
                 secs = int(time.time() - recorder.started)
                 cv2.circle(shown, (shown.shape[1] - 95, 20), 7, (0, 0, 255), -1)
                 cv2.putText(shown, f"REC {secs // 60:02d}:{secs % 60:02d}", (shown.shape[1] - 82, 26),
@@ -1038,7 +1070,8 @@ def main() -> None:
             if now - last_status >= 10:
                 last_status = now
                 log(f"status: {ctrl.mode}, pan {motor.angle:+.1f} deg, people {len(dets)}, "
-                    f"det {det.fps:.0f}fps" + (", NO SIGNAL" if no_signal else "")
+                    f"det {det.fps:.0f}fps, signal dropouts {dropouts}"
+                    + (", NO SIGNAL" if long_loss else "")
                     + (", PAUSED" if motor.paused else ""))
 
             cv2.putText(shown, "q quit   space pause motor   r record on/off",

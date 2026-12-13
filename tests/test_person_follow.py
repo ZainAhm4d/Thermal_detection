@@ -15,8 +15,13 @@ def person(cx, w=20, y1=200, h=60):
 
 
 def make(**kw):
+    kw = {"scan_mode": "sweep", **kw}       # steps tests ask for steps explicitly
     cfg = FollowConfig(frame_width=640, hfov_deg=6.2, limit_deg=90, speed_deg_s=9.0, **kw)
     return FollowController(cfg)
+
+
+def test_default_scan_is_sweep():
+    assert FollowConfig().scan_mode == "sweep"
 
 
 def test_scan_steps_right_then_reverses_at_limit():
@@ -357,3 +362,11 @@ def test_relay_off_is_retried_until_confirmed():
     pc._send = fake_send
     assert pc._ensure_off(2)
     assert sent.count("2off") == 5 and "alloff" in sent
+
+def test_standing_person_is_followed_as_long_as_detected_by_default():
+    # regression: a person standing still was dropped after 30 s ("has not moved")
+    c = make()
+    for i in range(240):                                         # 2 minutes, a view every 0.5 s
+        t = 5.0 + i * 0.5
+        d = c.update(t, 0.0, False, 1.0, [person(330)], t - 0.1)
+        assert c.mode == FOLLOW and d.sweep is None and not d.stop
